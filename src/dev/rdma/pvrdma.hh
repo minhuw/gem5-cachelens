@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "base/statistics.hh"
@@ -2801,172 +2802,209 @@ class Pvrdma : public PciDevice
         void reset() { *this = {}; }
     } queueDma;
 
-    struct CompletionDmaState
+    // Datapath DMA engine. Every request owns its completion callback;
+    // requests issue in FIFO order with at most maxOutstandingDma in
+    // flight. Completions may return out of order, so every dependent DMA
+    // (CQE after payload, producer after CQE, consumer after CQE) is issued
+    // only from its predecessor's completion.
+    struct DatapathDma
     {
-        enum class Stage : uint8_t
-        {
-            Idle,
-            Queued,
-            ReadCqRing,
-            WriteCqe,
-            PublishCqProducer,
-        } stage = Stage::Idle;
+        bool write = false;
+        bool payload = false;
+        uint64_t address = 0;
+        size_t size = 0;
+        uint8_t *data = nullptr;
+        std::function<void()> done;
+    };
+    std::deque<DatapathDma> dmaQueue;
+    uint32_t dmaOutstanding = 0;
+    const uint32_t maxOutstandingDma;
 
-        pvrdma::CompletionRecord record{};
-        std::function<void(pvrdma::CompletionSubmitResult)> done;
-        pvrdma::Ring ring{};
-        pvrdma::CompletionQueueElement cqe{};
-        uint32_t cqSlot = 0;
-        uint32_t cqNextProducer = 0;
-        uint32_t cqProducerLe = 0;
-
-        bool active() const { return stage != Stage::Idle; }
-        bool queued() const { return stage == Stage::Queued; }
-        void reset() { *this = {}; }
-    } completionDma;
-
-    struct TransportState
+    // Requester (SQ) state, one per QP handle.
+    struct SendEntry
     {
-        enum class Stage : uint8_t
-        {
-            Idle,
-            ReadSqWqe,
-            ReadSqPayload,
-            TryData,
-            WaitResponse,
-            RetryWait,
-            ReadRqWqe,
-            WriteRqPayload,
-            WaitReceiveData,
-            WaitReceiveCq,
-            WriteSqConsumer,
-            WriteRqConsumer,
-            TryAck,
-            TryRnr,
-            TryError,
-            WaitSendCq,
-        } stage = Stage::Idle;
-
-        pvrdma::QueueKind kind = pvrdma::QueueKind::None;
-        uint32_t qpHandle = 0;
-        uint32_t qpGeneration = 0;
-        uint32_t cqHandle = 0;
-        uint32_t cqGeneration = 0;
         uint32_t consumer = 0;
         uint32_t nextConsumer = 0;
-        uint32_t consumerLe = 0;
-        uint64_t wqeAddress = 0;
+        std::array<uint8_t, pvrdma::SqStride> slot{};
         pvrdma::PreparedWqe wqe{};
         pvrdma::MemoryRegionLease lease{};
         bool leaseHeld = false;
-        bool dmaBusy = false;
-        bool completionBackpressured = false;
-        bool keepAfterControl = false;
-        bool terminalQpError = false;
-        bool retryPending = false;
-        bool sendLoading = false;
-        bool rqWqeSelected = false;
-        bool hasAcceptedSegment = false;
-        size_t chunkIndex = 0;
-        size_t chunkOffset = 0;
-        size_t dmaPayloadOffset = 0;
-        size_t dmaRemaining = 0;
-        size_t dmaChunkLength = 0;
-        std::array<uint8_t, pvrdma::SqStride> sqSlot{};
-        std::array<uint8_t, pvrdma::RqStride> rqSlot{};
-        std::vector<uint8_t> payload;
-        EthPacketPtr packet;
-        pvrdma::rocev2::MacAddress localMac{};
-        pvrdma::rocev2::MacAddress remoteMac{};
-        pvrdma::rocev2::Gid localGid{};
-        pvrdma::rocev2::Gid remoteGid{};
-        uint32_t localQpn = 0;
-        uint32_t remoteQpn = 0;
-        uint32_t psn = 0;
-        uint32_t livePsn = 0;
-        uint32_t initialPsn = 0;
-        uint32_t acceptedPsn = 0;
-        uint32_t totalLength = 0;
-        uint16_t segmentIndex = 0;
-        uint16_t segmentCount = 0;
-        uint16_t acceptedSegmentIndex = 0;
-        pvrdma::rocev2::Opcode opcode = pvrdma::rocev2::Opcode::SendOnly;
-        pvrdma::rocev2::Opcode acceptedOpcode =
-            pvrdma::rocev2::Opcode::SendOnly;
-        uint16_t acceptedSegmentLength = 0;
-        uint32_t responseMsn = 0;
-        uint32_t lastAckMsn = 0;
-        uint8_t retryRemaining = 0;
-        uint8_t rnrRetryRemaining = 0;
-        pvrdma::rocev2::Syndrome responseSyndrome =
-            pvrdma::rocev2::Syndrome::Ack;
-        pvrdma::CompletionStatus status =
-            pvrdma::CompletionStatus::Success;
-
-        bool active() const { return stage != Stage::Idle; }
-        void reset() { *this = {}; }
-    } transport;
-
-    struct SendWqeState
-    {
-        uint32_t qpHandle = 0;
-        uint32_t qpGeneration = 0;
-        uint32_t cqHandle = 0;
-        uint32_t cqGeneration = 0;
-        uint32_t consumer = 0;
-        uint32_t nextConsumer = 0;
-        uint32_t consumerLe = 0;
-        uint64_t wqeAddress = 0;
-        std::array<uint8_t, pvrdma::SqStride> sqSlot{};
-        pvrdma::PreparedWqe wqe{};
-        pvrdma::MemoryRegionLease lease{};
-        bool leaseHeld = false;
-        size_t chunkIndex = 0;
-        size_t chunkOffset = 0;
-        size_t dmaPayloadOffset = 0;
-        size_t dmaRemaining = 0;
-        size_t dmaChunkLength = 0;
-        std::vector<uint8_t> payload;
-        pvrdma::rocev2::MacAddress localMac{};
-        pvrdma::rocev2::MacAddress remoteMac{};
-        pvrdma::rocev2::Gid localGid{};
-        pvrdma::rocev2::Gid remoteGid{};
-        uint32_t localQpn = 0;
-        uint32_t remoteQpn = 0;
+        bool loaded = false;
+        std::shared_ptr<std::vector<uint8_t>> payload;
+        // Payload read pieces in offset order; ready is the contiguous
+        // prefix whose reads completed.
+        struct Piece
+        {
+            size_t offset = 0;
+            uint64_t address = 0;
+            uint32_t length = 0;
+            bool done = false;
+        };
+        std::vector<Piece> pieces;
+        size_t nextPiece = 0;
+        size_t readyBytes = 0;
+        uint32_t dmaInFlight = 0;
         uint32_t initialPsn = 0;
         uint16_t segmentCount = 0;
         uint16_t sentSegments = 0;
         uint16_t ackedSegments = 0;
         uint8_t retryRemaining = 0;
         uint8_t rnrRetryRemaining = 0;
-        uint32_t lastAckMsn = 0;
-        pvrdma::CompletionStatus status =
-            pvrdma::CompletionStatus::Success;
-        bool terminalQpError = false;
-
-        bool readyToRetire() const
-        {
-            return terminalQpError ||
-                (segmentCount && ackedSegments == segmentCount);
-        }
+        pvrdma::CompletionStatus status = pvrdma::CompletionStatus::Success;
+        bool failed = false;
+        bool discard = false;
+        bool completing = false;
+        bool completed = false;
     };
 
-    std::deque<SendWqeState> sendWqes;
-    std::array<uint32_t, pvrdma::ObjectTableEntries> sqFetchHead{};
-    uint32_t sendQpHandle = 0;
-    uint32_t sendNextPsn = 0;
-    uint32_t sendRetryPsn = 0;
-    uint32_t sendRetryEndPsn = 0;
-    bool sendRetryActive = false;
-    bool sendRnrWait = false;
-    bool sendPipelineFailed = false;
-    bool sendAbortLoading = false;
-    EthPacketPtr sendPacket;
-    uint32_t sendPacketPsn = 0;
-    size_t sendPacketWqeIndex = 0;
-    uint16_t sendPacketSegmentIndex = 0;
-    size_t sendPacketPayloadBytes = 0;
-    bool sendPacketRetry = false;
+    struct Route
+    {
+        pvrdma::rocev2::MacAddress localMac{};
+        pvrdma::rocev2::MacAddress remoteMac{};
+        pvrdma::rocev2::Gid localGid{};
+        pvrdma::rocev2::Gid remoteGid{};
+        uint32_t localQpn = 0;
+        uint32_t remoteQpn = 0;
+        uint8_t trafficClass = 0;
+        uint32_t flowLabel = 0;
+        uint8_t hopLimit = 0xff;
+    };
+
+    struct ConsumerPublish
+    {
+        uint32_t target = 0;
+        uint32_t inFlight = 0;
+        uint32_t valueLe = 0;
+        bool pending = false;
+        bool busy = false;
+    };
+
+    struct Requester
+    {
+        bool open = false;
+        uint32_t cqHandle = 0;
+        uint32_t cqGeneration = 0;
+        std::deque<SendEntry> entries;
+        uint32_t fetchHead = 0;
+        bool fetchActive = false;
+        uint32_t nextPsn = 0;   // first PSN of the next loaded WQE
+        uint32_t txPsn = 0;     // next new PSN to transmit
+        uint32_t retryPsn = 0;
+        uint32_t retryEndPsn = 0;
+        bool retrying = false;
+        bool rnrWait = false;
+        bool failed = false;
+        ConsumerPublish consumer{};
+        std::unique_ptr<EventFunctionWrapper> timer;
+        bool timerRnr = false;
+    };
+    std::array<Requester, pvrdma::ObjectTableEntries> requesters;
+
+    // Responder (RQ) state, one per QP handle. Every accepted DATA segment
+    // belongs to one RQ entry (message) in PSN order.
+    struct RecvEntry
+    {
+        uint64_t seq = 0;
+        uint32_t consumer = 0;
+        uint32_t nextConsumer = 0;
+        std::array<uint8_t, pvrdma::RqStride> slot{};
+        pvrdma::PreparedWqe wqe{};
+        pvrdma::MemoryRegionLease lease{};
+        bool fetched = false;
+        bool decoded = false;
+        bool assigned = false;
+        bool leaseHeld = false;
+        bool lastArrived = false;
+        bool completing = false;
+        bool retired = false;
+        bool failed = false;
+        uint32_t length = 0;
+        uint32_t pendingSegments = 0;
+        uint32_t finalPsn = 0;
+        pvrdma::rocev2::Opcode finalOpcode = pvrdma::rocev2::Opcode::SendOnly;
+        uint16_t finalLength = 0;
+        pvrdma::CompletionStatus status = pvrdma::CompletionStatus::Success;
+    };
+
+    struct RecvSegment
+    {
+        EthPacketPtr packet;
+        const uint8_t *data = nullptr;
+        uint32_t length = 0;
+        uint32_t offset = 0;
+        uint32_t psn = 0;
+        uint64_t seq = 0;
+        bool last = false;
+        bool ackRequest = false;
+        bool issued = false;
+        bool placed = false;
+        uint8_t dmaPending = 0;
+    };
+
+    struct Control
+    {
+        bool pending = false;
+        pvrdma::rocev2::Syndrome syndrome = pvrdma::rocev2::Syndrome::Ack;
+        uint32_t psn = 0;
+        uint32_t msn = 0;
+        uint8_t rnrTimer = 0;
+    };
+
+    struct Responder
+    {
+        // Prefetched RQ WQEs are a cache of posted guest WQEs; it is only
+        // valid between commands (synced) and never holds an MR lease.
+        bool synced = false;
+        std::deque<RecvEntry> entries;  // slots [retire .. fetchHead)
+        std::deque<RecvSegment> segments;
+        uint64_t nextSeq = 0;
+        uint32_t fetchHead = 0;
+        uint32_t assignHead = 0;
+        uint32_t fetchesInFlight = 0;
+        bool inMessage = false;
+        bool nakSent = false;
+        bool failed = false;
+        bool hasAckable = false;
+        uint32_t ackablePsn = 0;
+        uint32_t sinceAck = 0;
+        ConsumerPublish consumer{};
+        Control control{};
+        // Abandons an open message whose requester stopped sending.
+        std::unique_ptr<EventFunctionWrapper> idleTimer;
+    };
+    std::array<Responder, pvrdma::ObjectTableEntries> responders;
+    uint32_t rxBufferedSegments = 0;
+    const uint32_t rxBufferSegments;
+    const uint32_t ackCoalesceSegments;
+    const uint32_t rqPrefetch;
+
+    // CQ writer, one per CQ handle: batches queued records into one ring
+    // read, contiguous CQE writes, then one producer publication.
+    struct CqWork
+    {
+        pvrdma::CompletionRecord record{};
+        std::function<void()> done;
+    };
+    struct CqEngine
+    {
+        enum class Stage : uint8_t
+        {
+            Idle,
+            ReadRing,
+            WriteCqes,
+            Publish,
+            Full,
+        } stage = Stage::Idle;
+        std::deque<CqWork> pending;
+        std::vector<CqWork> batch;
+        std::vector<pvrdma::CompletionQueueElement> cqes;
+        pvrdma::Ring ring{};
+        uint32_t nextProducer = 0;
+        uint32_t producerLe = 0;
+        uint32_t writes = 0;
+        bool observeAfterPublish = false;
+    };
+    std::array<CqEngine, pvrdma::ObjectTableEntries> cqEngines;
 
     enum class TxFrameClass : uint8_t
     {
@@ -2976,20 +3014,16 @@ class Pvrdma : public PciDevice
     };
     TxFrameClass txBusyClass = TxFrameClass::None;
     Tick txBusyStart = 0;
-
-    EthPacketPtr pendingRxPacket;
-    std::deque<EthPacketPtr> pendingRxPackets;
+    std::deque<uint32_t> controlQueue;
+    uint32_t dataCursor = 0;
     EthPacketPtr pendingErrorPacket;
-    bool transportPaused = false;
-    uint64_t receivePayloadDmaStarts = 0;
-    enum class TransportTimerKind : uint8_t
-    {
-        None,
-        Ack,
-        Rnr,
-        ReceiveIdle,
-    };
-    TransportTimerKind transportTimerKind = TransportTimerKind::None;
+
+    // Test hook: queued datapath work waits while set.
+    bool datapathPaused = false;
+    uint64_t workQps = 0;
+    uint64_t workCqs = 0;
+    uint64_t inFlightSegments = 0;
+    Tick inFlightSince = 0;
 
     const uint32_t transportWindowSegments;
 
@@ -3004,6 +3038,8 @@ class Pvrdma : public PciDevice
         statistics::Scalar payloadDmaWrites;
         statistics::Scalar payloadDmaRdBytes;
         statistics::Scalar payloadDmaWrBytes;
+        statistics::Scalar datapathMaxOutstanding;
+        statistics::Scalar datapathMaxQueued;
     } dmaStats;
 
     void descRead(Addr addr, int size, Event *event, uint8_t *data)
@@ -3041,6 +3077,11 @@ class Pvrdma : public PciDevice
         statistics::Scalar txSegmentsAcknowledged;
         statistics::Scalar txSegmentsAbandoned;
         statistics::Scalar txMaxSegmentsInFlight;
+        statistics::Scalar txSegmentsInFlightTicks;
+        statistics::Scalar txAckTimeouts;
+        statistics::Scalar txSequenceNaksReceived;
+        statistics::Scalar txRnrNaksReceived;
+        statistics::Vector txQpPayloadBytes;
         statistics::Scalar rxDataFramesReceived;
         statistics::Scalar rxDataEncodedBytesReceived;
         statistics::Scalar rxDataPayloadBytesReceived;
@@ -3054,6 +3095,11 @@ class Pvrdma : public PciDevice
         statistics::Scalar rxSegmentsDequeued;
         statistics::Scalar rxSegmentsDiscarded;
         statistics::Scalar rxMaxQueuedSegments;
+        statistics::Scalar rxSegmentsOverflowed;
+        statistics::Scalar rxRnrNaksSent;
+        statistics::Scalar rxSequenceNaksSent;
+        statistics::Scalar rxAcksSent;
+        statistics::Vector rxQpPayloadBytes;
     } transportStats;
 
     struct QueueStats : public statistics::Group
@@ -3080,6 +3126,7 @@ class Pvrdma : public PciDevice
         statistics::Scalar cqErrorPublished;
         statistics::Scalar cqPublicationRejected;
         statistics::Scalar cqPublicationBackpressured;
+        statistics::Scalar cqBatches;
         statistics::Scalar sqResetDiscarded;
         statistics::Scalar rqResetDiscarded;
         statistics::Scalar cqResetDiscarded;
@@ -3111,11 +3158,7 @@ class Pvrdma : public PciDevice
     EventFunctionWrapper responseWriteEvent;
     EventFunctionWrapper observationEvent;
     EventFunctionWrapper queueDmaEvent;
-    EventFunctionWrapper completionDmaEvent;
-    EventFunctionWrapper transportEvent;
-    EventFunctionWrapper sendEvent;
-    EventFunctionWrapper transportDmaEvent;
-    EventFunctionWrapper transportTimerEvent;
+    EventFunctionWrapper datapathEvent;
 
     bool observationQueued() const;
     bool completionBusy() const;
@@ -3136,79 +3179,98 @@ class Pvrdma : public PciDevice
     void checkQueueConservation();
 
     bool transportActive() const;
-    bool transportDmaBusy() const;
-    uint64_t sendSegmentsInFlight() const;
-    size_t receiveBacklog() const;
-    void sampleTransportSerialization();
-    void transportStatsReset();
-    bool queueReceivePacket(EthPacketPtr packet);
-    EthPacketPtr popReceivePacket();
-    bool revalidateSendWqe(const SendWqeState &send) const;
-    bool findSendSegment(uint32_t psn, size_t &wqe_index,
-                         uint16_t &segment_index) const;
-    void scheduleSend();
-    void runSend();
-    bool startSendLoad();
-    void finishSendLoad(pvrdma::CompletionStatus status =
-                            pvrdma::CompletionStatus::Success);
-    void startSendRetirement();
-    void failSendPipeline(size_t wqeIndex, pvrdma::CompletionStatus status);
-    void armSendAckTimer();
-    bool handleSendResponse(const pvrdma::rocev2::Packet &frame,
-                            pvrdma::QueuePair &qp);
-    bool sendAccepted(EthPacketPtr packet, TxFrameClass frameClass,
-                      size_t payloadBytes = 0, bool retry = false);
-    bool terminalCompletionBackpressured() const;
     bool runnableSq() const;
     bool activeMr() const;
-    bool revalidateTransport(bool requireCq = false) const;
-    bool revalidateTransportLease() const;
-    bool receiveSegmentMatches(const pvrdma::rocev2::Packet &packet,
-                               bool accepted) const;
+    bool backpressureOnly() const;
+    void maybeDrained();
+    void sampleTransportSerialization();
+    void sampleInFlight();
+    void setInFlight(int64_t delta);
+    void transportStatsReset();
+
+    void issueDma(bool write, uint64_t address, size_t size, uint8_t *data,
+                  bool payload, std::function<void()> done);
+    void pumpDma();
+    void kickDatapath();
+    void markQp(uint32_t handle);
+    void runDatapath();
+
+    bool currentRoute(const pvrdma::QueuePair &qp, Route &route) const;
+    bool requesterBusy(uint32_t handle) const;
+    bool responderBusy(uint32_t handle) const;
+    void invalidateRecvCaches();
     bool recvTransportPacket(EthPacketPtr packet);
     void transportSendDone();
-    void scheduleTransport();
-    void runTransport();
-    void transportDmaDone();
-    bool selectSend();
     void queueReverseError(const pvrdma::rocev2::Packet &received,
                            pvrdma::rocev2::Syndrome syndrome,
                            uint32_t responsePsn);
-    void startInbound();
-    // Category is device-local accounting only.
-    void startTransportDma(bool write, uint64_t address, size_t size,
-                           uint8_t *data, bool payload = false);
-    bool beginPayloadDma(bool write, size_t offset, size_t length);
-    void startPayloadDma(bool write);
-    void submitTransportCompletion();
-    void transportCompletionDone(pvrdma::CompletionSubmitResult result);
-    void failSend(pvrdma::CompletionStatus status =
-                      pvrdma::CompletionStatus::GeneralError,
-                  bool qpError = false);
-    void failReceive(pvrdma::CompletionStatus status, bool sendNak = false,
-                     pvrdma::rocev2::Syndrome syndrome =
-                         pvrdma::rocev2::Syndrome::RemoteOperationNak);
-    void prepareControl(pvrdma::rocev2::Syndrome syndrome,
-                        uint32_t responsePsn);
-    bool tryTransportPacket();
-    void publishConsumer(pvrdma::QueueKind kind);
-    void finishTransport(bool releaseLease = true);
-    void clearTransport();
-    void clearSendPipeline(bool countDiscarded = true);
-    void armTransportTimer(TransportTimerKind kind, Tick delay);
-    void cancelTransportTimer();
-    void transportTimerExpired();
-    bool handleInboundContinuation(const pvrdma::rocev2::Packet &packet);
-    bool replayFinal(const pvrdma::rocev2::Packet &packet);
+    bool sendAccepted(EthPacketPtr packet, TxFrameClass frameClass,
+                      size_t payloadBytes = 0, bool retry = false);
+    void pumpTx();
+    EthPacketPtr encodeControl(uint32_t handle);
+    EthPacketPtr encodeData(uint32_t handle, size_t &payloadBytes,
+                            bool &retry);
+    void commitData(uint32_t handle, bool retry, size_t payloadBytes);
 
-    pvrdma::CompletionSubmitResult submitCompletion(
-        const pvrdma::CompletionRecord &record,
-        std::function<void(pvrdma::CompletionSubmitResult)> done = {});
-    bool revalidateCompletion() const;
-    void startCompletion();
-    void completionDmaDone();
-    void finishCompletion();
-    void rejectCompletion(bool backpressure);
+    // Requester
+    void runRequester(uint32_t handle);
+    void openRequester(uint32_t handle);
+    void fetchSendWqe(uint32_t handle);
+    void sendWqeFetched(uint32_t handle, uint32_t consumer);
+    void readSendPayload(uint32_t handle, SendEntry &entry);
+    void resetRequester(uint32_t handle);
+    void sendPayloadRead(uint32_t handle, uint32_t consumer, size_t piece);
+    bool sendable(uint32_t handle) const;
+    const SendEntry *findSendEntry(const Requester &rq, uint32_t psn,
+                                   uint16_t &segment) const;
+    SendEntry *findSendEntry(Requester &rq, uint32_t psn,
+                             uint16_t &segment);
+    SendEntry *sendEntryAt(Requester &rq, uint32_t consumer);
+    void handleResponse(const pvrdma::rocev2::Packet &frame,
+                        pvrdma::QueuePair &qp);
+    void acknowledge(uint32_t handle, uint64_t count);
+    void beginRetry(uint32_t handle, bool rnr, uint8_t timer);
+    void failRequester(uint32_t handle, SendEntry &entry,
+                       pvrdma::CompletionStatus status);
+    void armRequesterTimer(uint32_t handle);
+    void requesterTimer(uint32_t handle);
+    void retireSends(uint32_t handle);
+    void publishConsumer(uint32_t handle, pvrdma::QueueKind kind);
+    void closeRequester(uint32_t handle);
+
+    // Responder
+    void openResponder(uint32_t handle, const pvrdma::QueuePair &qp);
+    void receiveData(const pvrdma::rocev2::Packet &frame,
+                     EthPacketPtr packet, pvrdma::QueuePair &qp);
+    void runResponder(uint32_t handle);
+    void fetchRecvWqes(uint32_t handle);
+    void recvWqeFetched(uint32_t handle, uint64_t seq);
+    RecvEntry *recvEntry(Responder &rs, uint64_t seq);
+    void placeSegments(uint32_t handle);
+    void segmentPlaced(uint32_t handle, uint32_t psn);
+    bool recvRetired(const Responder &rs, uint64_t seq) const;
+    void retireReceives(uint32_t handle);
+    void advanceAcks(uint32_t handle);
+    void queueControl(uint32_t handle, pvrdma::rocev2::Syndrome syndrome,
+                      uint32_t psn);
+    void failResponder(uint32_t handle, RecvEntry *entry,
+                       pvrdma::CompletionStatus status,
+                       pvrdma::rocev2::Syndrome syndrome, bool nak,
+                       uint32_t psn);
+    void closeResponder(uint32_t handle);
+    void armResponderIdle(uint32_t handle);
+    void responderIdle(uint32_t handle);
+
+    void clearTransport();
+
+    void submitCompletion(const pvrdma::CompletionRecord &record,
+                          std::function<void()> done);
+    bool validCompletion(const pvrdma::CompletionRecord &record) const;
+    void markCq(uint32_t handle);
+    void runCq(uint32_t handle);
+    void cqRingRead(uint32_t handle);
+    void cqeWritten(uint32_t handle);
+    void cqPublished(uint32_t handle);
 
     void startDsr();
     void dsrReadDone();

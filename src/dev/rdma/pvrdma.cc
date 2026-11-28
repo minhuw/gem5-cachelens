@@ -3,6 +3,7 @@
 #include "dev/rdma/pvrdma.hh"
 
 #include <cstring>
+#include <string>
 
 #include "base/logging.hh"
 #include "mem/packet_access.hh"
@@ -21,7 +22,11 @@ Pvrdma::DmaStats::DmaStats(statistics::Group *parent)
       ADD_STAT(payloadDmaReads, statistics::units::Count::get(), "payloadDmaReads issued by device"),
       ADD_STAT(payloadDmaWrites, statistics::units::Count::get(), "payloadDmaWrites issued by device"),
       ADD_STAT(payloadDmaRdBytes, statistics::units::Byte::get(), "payloadDmaRdBytes issued by device"),
-      ADD_STAT(payloadDmaWrBytes, statistics::units::Byte::get(), "payloadDmaWrBytes issued by device")
+      ADD_STAT(payloadDmaWrBytes, statistics::units::Byte::get(), "payloadDmaWrBytes issued by device"),
+      ADD_STAT(datapathMaxOutstanding, statistics::units::Count::get(),
+               "Maximum datapath DMA requests in flight"),
+      ADD_STAT(datapathMaxQueued, statistics::units::Count::get(),
+               "Maximum datapath DMA requests waiting to issue")
 {
 }
 
@@ -63,6 +68,16 @@ Pvrdma::TransportStats::TransportStats(Pvrdma &parent)
                "Unique in-flight DATA segments abandoned by terminal error"),
       ADD_STAT(txMaxSegmentsInFlight, statistics::units::Count::get(),
                "Maximum live unique DATA segments after reset"),
+      ADD_STAT(txSegmentsInFlightTicks, statistics::units::Count::get(),
+               "Integral of live DATA segments over ticks"),
+      ADD_STAT(txAckTimeouts, statistics::units::Count::get(),
+               "Requester ACK timeouts"),
+      ADD_STAT(txSequenceNaksReceived, statistics::units::Count::get(),
+               "Sequence NAKs received by the requester"),
+      ADD_STAT(txRnrNaksReceived, statistics::units::Count::get(),
+               "RNR NAKs received by the requester"),
+      ADD_STAT(txQpPayloadBytes, statistics::units::Byte::get(),
+               "DATA payload bytes transmitted per QP handle"),
       ADD_STAT(rxDataFramesReceived, statistics::units::Count::get(),
                "Routed decoded DATA frames accepted by the device"),
       ADD_STAT(rxDataEncodedBytesReceived, statistics::units::Byte::get(),
@@ -89,14 +104,28 @@ Pvrdma::TransportStats::TransportStats(Pvrdma &parent)
       ADD_STAT(rxSegmentsDiscarded, statistics::units::Count::get(),
                "Queued DATA frames discarded by reset or cleanup"),
       ADD_STAT(rxMaxQueuedSegments, statistics::units::Count::get(),
-               "Maximum live receive backlog after reset")
-{}
+               "Maximum live receive backlog after reset"),
+      ADD_STAT(rxSegmentsOverflowed, statistics::units::Count::get(),
+               "In-order DATA frames dropped on a full receive buffer"),
+      ADD_STAT(rxRnrNaksSent, statistics::units::Count::get(),
+               "RNR NAKs sent by the responder"),
+      ADD_STAT(rxSequenceNaksSent, statistics::units::Count::get(),
+               "Sequence NAKs sent by the responder"),
+      ADD_STAT(rxAcksSent, statistics::units::Count::get(),
+               "Coalesced cumulative ACKs queued by the responder"),
+      ADD_STAT(rxQpPayloadBytes, statistics::units::Byte::get(),
+               "Payload bytes placed per QP handle")
+{
+    txQpPayloadBytes.init(pvrdma::ObjectTableEntries);
+    rxQpPayloadBytes.init(pvrdma::ObjectTableEntries);
+}
 
 void
 Pvrdma::TransportStats::preDumpStats()
 {
     statistics::Group::preDumpStats();
     device.sampleTransportSerialization();
+    device.sampleInFlight();
 }
 
 Pvrdma::QueueStats::QueueStats(Pvrdma &parent)
@@ -137,6 +166,8 @@ Pvrdma::QueueStats::QueueStats(Pvrdma &parent)
                "Rejected completion publication requests"),
       ADD_STAT(cqPublicationBackpressured, statistics::units::Count::get(),
                "Completion publications blocked by full rings"),
+      ADD_STAT(cqBatches, statistics::units::Count::get(),
+               "CQ producer publications (one per CQE batch)"),
       ADD_STAT(sqResetDiscarded, statistics::units::Count::get(),
                "SQ occupancy discarded by reset or removal"),
       ADD_STAT(rqResetDiscarded, statistics::units::Count::get(),
@@ -185,6 +216,10 @@ Pvrdma::Pvrdma(const Params &p)
     : PciDevice(p), interface(name() + ".interface", *this),
       companionMacWordSwap(p.companion_mac_word_swap),
       controlCompletionLatency(p.control_completion_latency),
+      maxOutstandingDma(p.max_outstanding_dma),
+      rxBufferSegments(p.rx_buffer_segments),
+      ackCoalesceSegments(p.ack_coalesce_segments),
+      rqPrefetch(p.rq_prefetch),
       transportWindowSegments(p.transport_window_segments),
       dmaStats(this), transportStats(*this), queueStats(*this),
       dsrReadEvent([this] { dsrReadDone(); }, name() + ".dsrRead"),
@@ -199,24 +234,26 @@ Pvrdma::Pvrdma(const Params &p)
       observationEvent([this] { startObservation(); },
                        name() + ".queueObservation"),
       queueDmaEvent([this] { queueDmaDone(); }, name() + ".queueDma"),
-      completionDmaEvent(
-          [this] {
-              if (completionDma.queued())
-                  startCompletion();
-              else
-                  completionDmaDone();
-          }, name() + ".completionDma"),
-      transportEvent([this] { runTransport(); }, name() + ".transport"),
-      sendEvent([this] { runSend(); }, name() + ".send"),
-      transportDmaEvent([this] { transportDmaDone(); },
-                        name() + ".transportDma"),
-      transportTimerEvent([this] { transportTimerExpired(); },
-                          name() + ".transportTimer")
+      datapathEvent([this] { runDatapath(); }, name() + ".datapath")
 {
     fatal_if(!transportWindowSegments ||
                  transportWindowSegments >= pvrdma::PsnHalfRange,
              "PVRDMA transport_window_segments must be in [1, %u]",
              pvrdma::PsnHalfRange - 1);
+    fatal_if(!maxOutstandingDma || !rxBufferSegments ||
+                 !ackCoalesceSegments || !rqPrefetch,
+             "PVRDMA max_outstanding_dma, rx_buffer_segments, "
+             "ack_coalesce_segments and rq_prefetch must be nonzero");
+    for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+         ++handle) {
+        requesters[handle].timer = std::make_unique<EventFunctionWrapper>(
+            [this, handle] { requesterTimer(handle); },
+            name() + ".ackTimer" + std::to_string(handle));
+        responders[handle].idleTimer =
+            std::make_unique<EventFunctionWrapper>(
+                [this, handle] { responderIdle(handle); },
+                name() + ".receiveIdle" + std::to_string(handle));
+    }
     const auto *mac = p.hardware_address.bytes();
     regs.macLow = static_cast<uint32_t>(mac[0]) |
                   (static_cast<uint32_t>(mac[1]) << 8) |
@@ -383,12 +420,6 @@ Pvrdma::observationQueued() const
 }
 
 bool
-Pvrdma::completionBusy() const
-{
-    return completionDma.active() || completionDmaEvent.scheduled();
-}
-
-bool
 Pvrdma::validDoorbell(const pvrdma::Doorbell &doorbell) const
 {
     return pvrdma::validDoorbell(doorbell, controlState, completionQueues,
@@ -417,16 +448,14 @@ Pvrdma::writeDoorbell(uint64_t offset, PacketPtr pkt)
         break;
       case pvrdma::DoorbellAction::CqPoll:
         queueStats.cqPollDoorbells++;
-        if (transport.active() && transport.cqHandle == doorbell.handle)
-            transport.completionBackpressured = false;
+        if (cqEngines[doorbell.handle].stage == CqEngine::Stage::Full) {
+            cqEngines[doorbell.handle].stage = CqEngine::Stage::Idle;
+            markCq(doorbell.handle);
+        }
         if (!pvrdma::cqPollNeedsObservation(
                 completionQueues.entries[doorbell.handle]) &&
-            !(completionDma.stage ==
-                  CompletionDmaState::Stage::PublishCqProducer &&
-              completionDma.record.cqHandle == doorbell.handle)) {
-            scheduleTransport();
+            cqEngines[doorbell.handle].stage != CqEngine::Stage::Publish)
             return;
-        }
         break;
       case pvrdma::DoorbellAction::CqArmSolicited:
         queueStats.cqArmDoorbells++;
@@ -462,8 +491,7 @@ void
 Pvrdma::scheduleObservation()
 {
     if (controlState == pvrdma::ControlState::Active &&
-        !queueDma.active() && !completionBusy() && !transportDmaBusy() &&
-        observationQueued() &&
+        !queueDma.active() && observationQueued() &&
         !observationEvent.scheduled())
         schedule(observationEvent, nextCycle());
 }
@@ -485,6 +513,13 @@ Pvrdma::selectObservation()
         if (!(*mask & bit))
             continue;
         *mask &= ~bit;
+        if (kind == pvrdma::QueueKind::Cq &&
+            cqEngines[handle].stage == CqEngine::Stage::Publish) {
+            // The guest may already see the CQEs being published; observe
+            // once the producer is committed.
+            cqEngines[handle].observeAfterPublish = true;
+            continue;
+        }
         observationCursor = (index + 1) %
             (3 * pvrdma::ObjectTableEntries);
         queueDma.kind = kind;
@@ -548,8 +583,7 @@ void
 Pvrdma::startObservation()
 {
     if (controlState != pvrdma::ControlState::Active ||
-        queueDma.active() || completionBusy() || transportDmaBusy() ||
-        !selectObservation())
+        queueDma.active() || !selectObservation())
         return;
     if (!revalidateObservation() || !queueDma.ringAddress) {
         queueStats.ringObservationsRejected++;
@@ -575,6 +609,12 @@ Pvrdma::queueDmaDone()
         uint32_t consumer = cq.consumerHead;
         accepted = pvrdma::observeConsumer(
             queueDma.ring, cq.cqe, cq.producerTail, consumer, delta);
+        if (!accepted &&
+            cqEngines[queueDma.handle].stage == CqEngine::Stage::Publish) {
+            cqEngines[queueDma.handle].observeAfterPublish = true;
+            finishObservation();
+            return;
+        }
         if (accepted && delta) {
             sampleQueueOccupancy();
             cq.consumerHead = consumer;
@@ -605,6 +645,14 @@ Pvrdma::queueDmaDone()
         refreshQueueGauges();
         sampleCurrentQueueOccupancy();
         checkQueueConservation();
+        if (queueDma.kind == pvrdma::QueueKind::Cq) {
+            auto &engine = cqEngines[queueDma.handle];
+            if (engine.stage == CqEngine::Stage::Full)
+                engine.stage = CqEngine::Stage::Idle;
+            markCq(queueDma.handle);
+        } else {
+            markQp(queueDma.handle);
+        }
     } else {
         checkQueueConservation();
     }
@@ -616,12 +664,8 @@ Pvrdma::finishObservation()
 {
     queueDma.reset();
     scheduleObservation();
-    scheduleTransport();
-    if (pvrdma::checkpointStable(controlState, dmaPending(),
-                                 observationQueued(), queueDma.active(),
-                                 completionBusy(), transportActive(),
-                                 runnableSq(), activeMr()))
-        signalDrainDone();
+    kickDatapath();
+    maybeDrained();
 }
 
 void
@@ -707,89 +751,6 @@ Pvrdma::queueStatsReset()
     queueStats.cqOutstandingAtReset = queueStats.cqOutstanding.value();
     lastQueueSample = curTick();
     sampleCurrentQueueOccupancy();
-}
-
-uint64_t
-Pvrdma::sendSegmentsInFlight() const
-{
-    uint64_t count = 0;
-    for (const auto &send : sendWqes)
-        count += send.sentSegments - send.ackedSegments;
-    if (transportWindowSegments == 1 &&
-        transport.kind == pvrdma::QueueKind::Sq &&
-        (transport.stage == TransportState::Stage::WaitResponse ||
-         transport.stage == TransportState::Stage::RetryWait ||
-         (transport.stage == TransportState::Stage::TryData &&
-          transport.retryPending)))
-        ++count;
-    return count;
-}
-
-size_t
-Pvrdma::receiveBacklog() const
-{
-    return (pendingRxPacket ? 1 : 0) + pendingRxPackets.size();
-}
-
-void
-Pvrdma::sampleTransportSerialization()
-{
-    if (txBusyClass == TxFrameClass::None)
-        return;
-    const Tick now = curTick();
-    const Tick elapsed = now - txBusyStart;
-    if (txBusyClass == TxFrameClass::Data)
-        transportStats.txDataSerializationTicks += elapsed;
-    else
-        transportStats.txControlSerializationTicks += elapsed;
-    txBusyStart = now;
-}
-
-void
-Pvrdma::transportStatsReset()
-{
-    const uint64_t in_flight = sendSegmentsInFlight();
-    const size_t backlog = receiveBacklog();
-    transportStats.txSegmentsInFlight = in_flight;
-    transportStats.txSegmentsInFlightAtReset = in_flight;
-    transportStats.txMaxSegmentsInFlight = in_flight;
-    transportStats.rxQueuedSegments = backlog;
-    transportStats.rxQueuedSegmentsAtReset = backlog;
-    transportStats.rxMaxQueuedSegments = backlog;
-    if (txBusyClass != TxFrameClass::None)
-        txBusyStart = curTick();
-}
-
-bool
-Pvrdma::queueReceivePacket(EthPacketPtr packet)
-{
-    if (!packet || receiveBacklog() >= transportWindowSegments)
-        return false;
-    if (!pendingRxPacket)
-        pendingRxPacket = std::move(packet);
-    else
-        pendingRxPackets.push_back(std::move(packet));
-    transportStats.rxSegmentsEnqueued++;
-    const uint64_t queued = receiveBacklog();
-    transportStats.rxQueuedSegments = queued;
-    if (queued > transportStats.rxMaxQueuedSegments.value())
-        transportStats.rxMaxQueuedSegments = queued;
-    return true;
-}
-
-EthPacketPtr
-Pvrdma::popReceivePacket()
-{
-    if (!pendingRxPacket)
-        return {};
-    EthPacketPtr packet = std::move(pendingRxPacket);
-    if (!pendingRxPackets.empty()) {
-        pendingRxPacket = std::move(pendingRxPackets.front());
-        pendingRxPackets.pop_front();
-    }
-    transportStats.rxSegmentsDequeued++;
-    transportStats.rxQueuedSegments = receiveBacklog();
-    return packet;
 }
 
 void
@@ -964,8 +925,9 @@ ackDelay(uint8_t timeout)
                            sim_clock::as_int::ns);
 }
 
-// ponytail: the device-wide single receive flight is abandoned after this
-// local ceiling; move to per-QP receive timers if concurrent transport lands.
+
+// A responder abandons an open message after this local ceiling without a
+// continuation (the requester retries well inside it, or has failed).
 constexpr uint8_t ReceiveIdleTimeoutEncoding = 10;
 
 Tick
@@ -995,35 +957,97 @@ Pvrdma::Interface::sendDone()
     device.transportSendDone();
 }
 
+
+namespace
+{
+
+uint32_t
+lowestBit(uint64_t mask)
+{
+    return __builtin_ctzll(mask);
+}
+
+pvrdma::CompletionStatus
+nakStatus(pvrdma::rocev2::Syndrome syndrome)
+{
+    using pvrdma::rocev2::Syndrome;
+    return syndrome == Syndrome::InvalidRequestNak ?
+        pvrdma::CompletionStatus::RemoteInvalidRequestError :
+        syndrome == Syndrome::RemoteAccessNak ?
+            pvrdma::CompletionStatus::RemoteAccessError :
+            pvrdma::CompletionStatus::RemoteOperationError;
+}
+
+} // anonymous namespace
+
+// ------------------------------------------------------------ activity
+
+bool
+Pvrdma::requesterBusy(uint32_t handle) const
+{
+    const auto &rq = requesters[handle];
+    return rq.open || rq.consumer.busy || rq.consumer.pending ||
+        (rq.timer && rq.timer->scheduled());
+}
+
+bool
+Pvrdma::responderBusy(uint32_t handle) const
+{
+    const auto &rs = responders[handle];
+    if (!rs.segments.empty() || rs.fetchesInFlight || rs.failed ||
+        rs.inMessage || rs.consumer.busy || rs.consumer.pending ||
+        rs.control.pending)
+        return true;
+    return std::any_of(rs.entries.begin(), rs.entries.end(),
+                       [](const auto &entry) { return entry.assigned; });
+}
+
 bool
 Pvrdma::transportActive() const
 {
-    return transport.active() || transportEvent.scheduled() ||
-        sendEvent.scheduled() || transportTimerEvent.scheduled() ||
-        transport.dmaBusy || !sendWqes.empty() || sendPacket ||
-        txBusyClass != TxFrameClass::None || pendingRxPacket ||
-        !pendingRxPackets.empty() || pendingErrorPacket;
+    if (dmaOutstanding || !dmaQueue.empty() || datapathEvent.scheduled() ||
+        txBusyClass != TxFrameClass::None || !controlQueue.empty() ||
+        pendingErrorPacket || rxBufferedSegments || completionBusy())
+        return true;
+    for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+         ++handle) {
+        if (requesterBusy(handle) || responderBusy(handle))
+            return true;
+    }
+    return false;
 }
 
 bool
-Pvrdma::transportDmaBusy() const
+Pvrdma::backpressureOnly() const
 {
-    return transport.dmaBusy || transportDmaEvent.scheduled();
+    if (dmaOutstanding || !dmaQueue.empty() ||
+        txBusyClass != TxFrameClass::None)
+        return false;
+    // Only terminal error CQEs may be cancelled; a held success refuses.
+    bool full = false;
+    for (const auto &engine : cqEngines) {
+        if (engine.stage == CqEngine::Stage::Full) {
+            full = true;
+            for (const auto &work : engine.pending) {
+                if (work.record.status == pvrdma::CompletionStatus::Success)
+                    return false;
+            }
+        } else if (engine.stage != CqEngine::Stage::Idle) {
+            return false;
+        }
+    }
+    return full;
 }
 
-bool
-Pvrdma::terminalCompletionBackpressured() const
+void
+Pvrdma::maybeDrained()
 {
-    const auto stage = transport.kind == pvrdma::QueueKind::Rq ?
-        TransportState::Stage::WaitReceiveCq :
-        TransportState::Stage::WaitSendCq;
-    return transport.active() &&
-        (transport.kind == pvrdma::QueueKind::Rq ||
-         transport.kind == pvrdma::QueueKind::Sq) &&
-        transport.terminalQpError && transport.stage == stage &&
-        transport.completionBackpressured && !completionBusy() &&
-        !transportDmaBusy() && !dmaPending() &&
-        txBusyClass == TxFrameClass::None && !sendEvent.scheduled();
+    if (drainState() == DrainState::Draining &&
+        pvrdma::checkpointStable(controlState, dmaPending(),
+                                 observationQueued(), queueDma.active(),
+                                 completionBusy(), transportActive(),
+                                 runnableSq(), activeMr()))
+        signalDrainDone();
 }
 
 bool
@@ -1048,558 +1072,194 @@ Pvrdma::runnableSq() const
 }
 
 bool
-Pvrdma::revalidateTransport(bool require_cq) const
+Pvrdma::currentRoute(const pvrdma::QueuePair &qp, Route &route) const
 {
-    if (controlState != pvrdma::ControlState::Active ||
-        !transport.qpHandle ||
-        transport.qpHandle >= pvrdma::ObjectTableEntries)
-        return false;
-    const auto &qp = queuePairs.entries[transport.qpHandle];
-    if (!qp.valid || qp.qpHandle != transport.qpHandle ||
-        qp.generation != transport.qpGeneration ||
-        qp.qpn != transport.localQpn ||
-        qp.attributes.destinationQpNumber != transport.remoteQpn ||
-        storedMac(qp) != transport.remoteMac)
-        return false;
-    pvrdma::rocev2::Gid local_gid{}, remote_gid{};
-    if (!routeGids(qp, gids, gidValid, transport.localMac,
-                   local_gid, remote_gid) ||
-        local_gid != transport.localGid || remote_gid != transport.remoteGid)
-        return false;
-    if (transport.kind == pvrdma::QueueKind::Sq) {
-        if (qp.state != pvrdma::QpState::ReadyToSend ||
-            qp.sendCqHandle != transport.cqHandle ||
-            qp.sqConsumerHead != transport.consumer ||
-            qp.attributes.sendPsn != transport.livePsn)
-            return false;
-    } else if (transport.kind == pvrdma::QueueKind::Rq) {
-        if ((qp.state != pvrdma::QpState::ReadyToReceive &&
-             qp.state != pvrdma::QpState::ReadyToSend) ||
-            qp.recvCqHandle != transport.cqHandle ||
-            qp.rqConsumerHead != transport.consumer ||
-            qp.attributes.receivePsn != transport.livePsn)
-            return false;
-    } else {
-        return false;
-    }
-    if (!require_cq)
-        return true;
-    if (!transport.cqHandle ||
-        transport.cqHandle >= pvrdma::ObjectTableEntries)
-        return false;
-    const auto &cq = completionQueues.entries[transport.cqHandle];
-    return cq.valid && cq.cqHandle == transport.cqHandle &&
-        cq.generation == transport.cqGeneration;
+    route.localMac = pvrdma::transportMac(regs, companionMacWordSwap);
+    route.remoteMac = storedMac(qp);
+    route.localQpn = qp.qpn;
+    route.remoteQpn = qp.attributes.destinationQpNumber;
+    const auto &grh = qp.attributes.addressHandle.globalRoute;
+    route.trafficClass = grh.trafficClass;
+    route.flowLabel = grh.flowLabel;
+    route.hopLimit = grh.hopLimit ? grh.hopLimit : 0xff;
+    return routeGids(qp, gids, gidValid, route.localMac, route.localGid,
+                     route.remoteGid) &&
+        pvrdma::validQpn(route.localQpn) && pvrdma::validQpn(route.remoteQpn);
 }
 
-bool
-Pvrdma::revalidateTransportLease() const
+// ------------------------------------------------------------ statistics
+
+void
+Pvrdma::sampleTransportSerialization()
 {
-    if (!transport.leaseHeld || !revalidateTransport())
-        return false;
-    const auto &lease = transport.lease;
-    if (!lease.slot || lease.slot >= pvrdma::ObjectTableEntries)
-        return false;
-    const auto &mr = memoryRegions.entries[lease.slot];
-    const auto &qp = queuePairs.entries[transport.qpHandle];
-    return mr.valid && mr.generation == lease.generation &&
-        mr.mrHandle == transport.wqe.lkey && mr.lkey == transport.wqe.lkey &&
-        mr.pdHandle == qp.pdHandle && mr.activeReferences;
+    if (txBusyClass == TxFrameClass::None)
+        return;
+    const Tick now = curTick();
+    const Tick elapsed = now - txBusyStart;
+    if (txBusyClass == TxFrameClass::Data)
+        transportStats.txDataSerializationTicks += elapsed;
+    else
+        transportStats.txControlSerializationTicks += elapsed;
+    txBusyStart = now;
 }
 
-bool
-Pvrdma::receiveSegmentMatches(const pvrdma::rocev2::Packet &frame,
-                              bool accepted) const
+void
+Pvrdma::sampleInFlight()
 {
-    if (!transport.active() || transport.kind != pvrdma::QueueKind::Rq ||
-        (accepted && !transport.hasAcceptedSegment) ||
-        frame.destinationMac != transport.localMac ||
-        frame.sourceGid != transport.remoteGid ||
-        frame.destinationGid != transport.localGid ||
-        frame.destinationQpn != transport.localQpn)
-        return false;
-
-    const auto opcode = accepted ? transport.acceptedOpcode :
-                                   transport.opcode;
-    const uint32_t psn = accepted ? transport.acceptedPsn : transport.psn;
-    const size_t index = accepted ? transport.acceptedSegmentIndex :
-                                    transport.segmentIndex;
-    const size_t offset = index * pvrdma::FixedMtu;
-    if (!accepted && offset > transport.totalLength)
-        return false;
-    const size_t length = accepted ? transport.acceptedSegmentLength :
-                                     transport.totalLength - offset;
-    return frame.opcode == opcode && frame.psn == psn &&
-        frame.payload.size == length &&
-        offset <= transport.payload.size() &&
-        length <= transport.payload.size() - offset &&
-        (!length || std::equal(frame.payload.data,
-                               frame.payload.data + length,
-                               transport.payload.begin() + offset));
+    const Tick now = curTick();
+    transportStats.txSegmentsInFlightTicks +=
+        double(inFlightSegments) * double(now - inFlightSince);
+    inFlightSince = now;
 }
 
-bool
-Pvrdma::handleSendResponse(const pvrdma::rocev2::Packet &frame,
-                           pvrdma::QueuePair &qp)
+void
+Pvrdma::setInFlight(int64_t delta)
 {
-    using pvrdma::rocev2::Syndrome;
-    if (sendWqes.empty() || qp.qpHandle != sendQpHandle ||
-        !revalidateSendWqe(sendWqes.front()))
-        return true;
-    const uint64_t in_flight = sendSegmentsInFlight();
-    if (!in_flight)
-        return true;
-    const uint32_t distance = pvrdma::psnDistance(
-        qp.attributes.sendPsn, frame.psn);
-    if (distance >= pvrdma::PsnHalfRange)
-        return true;
-
-    const auto acknowledge = [&](uint64_t count) {
-        panic_if(count > sendSegmentsInFlight(),
-                 "PVRDMA acknowledged unsent pipeline segments");
-        uint64_t remaining = count;
-        for (auto &send : sendWqes) {
-            const uint64_t available = send.sentSegments -
-                send.ackedSegments;
-            const uint64_t accepted = std::min(remaining, available);
-            send.ackedSegments += accepted;
-            if (accepted)
-                send.lastAckMsn = frame.msn;
-            remaining -= accepted;
-            if (!remaining)
-                break;
-        }
-        qp.attributes.sendPsn = (qp.attributes.sendPsn + count) &
-            pvrdma::rocev2::Field24Mask;
-        transport.livePsn = qp.attributes.sendPsn;
-        transportStats.txSegmentsAcknowledged += count;
-        transportStats.txSegmentsInFlight = sendSegmentsInFlight();
-        if (sendRetryActive) {
-            const uint32_t retry_distance = pvrdma::psnDistance(
-                qp.attributes.sendPsn, sendRetryPsn);
-            if (retry_distance >= pvrdma::PsnHalfRange)
-                sendRetryPsn = qp.attributes.sendPsn;
-            if (!sendSegmentsInFlight())
-                sendRetryActive = false;
-        }
-    };
-    const auto begin_retry = [&](bool rnr, uint8_t timer) {
-        size_t wqe_index = 0;
-        uint16_t segment_index = 0;
-        if (!findSendSegment(qp.attributes.sendPsn, wqe_index,
-                             segment_index)) {
-            failSendPipeline(0,
-                pvrdma::CompletionStatus::GeneralError);
-            return;
-        }
-        auto &send = sendWqes[wqe_index];
-        uint8_t &remaining = rnr ? send.rnrRetryRemaining :
-                                  send.retryRemaining;
-        if (!pvrdma::useRetry(remaining)) {
-            failSendPipeline(wqe_index, rnr ?
-                pvrdma::CompletionStatus::RnrRetryExceededError :
-                pvrdma::CompletionStatus::RetryExceededError);
-            return;
-        }
-        cancelTransportTimer();
-        sendRetryPsn = qp.attributes.sendPsn;
-        sendRetryEndPsn = (qp.attributes.sendPsn +
-            sendSegmentsInFlight()) & pvrdma::rocev2::Field24Mask;
-        sendRetryActive = !rnr;
-        sendRnrWait = rnr;
-        if (rnr)
-            armTransportTimer(TransportTimerKind::Rnr, rnrDelay(timer));
-        else
-            scheduleSend();
-    };
-
-    // Continuations already on the wire can NAK after their first segment
-    // selected RNR backoff.  Only suppress responses for that same WQE;
-    // errors for a later WQE must remain actionable.
-    bool stale_rnr_response = false;
-    if (sendRnrWait &&
-        (frame.syndrome == Syndrome::Rnr ||
-         frame.syndrome == Syndrome::SequenceNak ||
-         frame.syndrome == Syndrome::InvalidRequestNak)) {
-        size_t retry_wqe = 0;
-        size_t response_wqe = 0;
-        uint16_t retry_segment = 0;
-        uint16_t response_segment = 0;
-        stale_rnr_response =
-            findSendSegment(sendRetryPsn, retry_wqe, retry_segment) &&
-            findSendSegment(frame.psn, response_wqe, response_segment) &&
-            retry_wqe == response_wqe;
-    }
-    if (stale_rnr_response)
-        return true;
-
-    if (frame.syndrome == Syndrome::Ack) {
-        if (distance >= in_flight) {
-            armSendAckTimer();
-            return true;
-        }
-        cancelTransportTimer();
-        sendRnrWait = false;
-        acknowledge(distance + 1);
-        if (sendSegmentsInFlight())
-            armSendAckTimer();
-    } else if (frame.syndrome == Syndrome::SequenceNak) {
-        cancelTransportTimer();
-        sendRnrWait = false;
-        if (distance > in_flight) {
-            // The deque front may already own a success retirement snapshot.
-            // Fail the first unacknowledged WQE, not that completed prefix.
-            size_t wqe_index = 0;
-            uint16_t segment_index = 0;
-            panic_if(!findSendSegment(qp.attributes.sendPsn, wqe_index,
-                                     segment_index),
-                     "PVRDMA live SEND PSN has no pipeline WQE");
-            failSendPipeline(wqe_index,
-                pvrdma::CompletionStatus::GeneralError);
-            return true;
-        }
-        if (distance)
-            acknowledge(distance);
-        if (distance < in_flight)
-            begin_retry(false, 0);
-    } else if (frame.syndrome == Syndrome::Rnr) {
-        if (distance >= in_flight) {
-            armSendAckTimer();
-            return true;
-        }
-        cancelTransportTimer();
-        if (distance)
-            acknowledge(distance);
-        begin_retry(true, frame.rnrTimer);
-    } else {
-        if (distance >= in_flight) {
-            armSendAckTimer();
-            return true;
-        }
-        cancelTransportTimer();
-        sendRnrWait = false;
-        if (distance)
-            acknowledge(distance);
-        size_t wqe_index = 0;
-        uint16_t segment_index = 0;
-        if (!findSendSegment(qp.attributes.sendPsn, wqe_index,
-                             segment_index)) {
-            failSendPipeline(0,
-                pvrdma::CompletionStatus::GeneralError);
-            return true;
-        }
-        const auto status = frame.syndrome == Syndrome::InvalidRequestNak ?
-            pvrdma::CompletionStatus::RemoteInvalidRequestError :
-            frame.syndrome == Syndrome::RemoteAccessNak ?
-                pvrdma::CompletionStatus::RemoteAccessError :
-                pvrdma::CompletionStatus::RemoteOperationError;
-        failSendPipeline(wqe_index, status);
-    }
-    scheduleTransport();
-    scheduleSend();
-    return true;
+    sampleInFlight();
+    panic_if(delta < 0 && uint64_t(-delta) > inFlightSegments,
+             "PVRDMA in-flight segment count underflow");
+    inFlightSegments += delta;
+    transportStats.txSegmentsInFlight = inFlightSegments;
+    if (inFlightSegments > transportStats.txMaxSegmentsInFlight.value())
+        transportStats.txMaxSegmentsInFlight = inFlightSegments;
 }
 
-bool
-Pvrdma::recvTransportPacket(EthPacketPtr packet)
+void
+Pvrdma::transportStatsReset()
 {
-    using namespace pvrdma::rocev2;
-    if (!packet)
-        return false;
-    if (packet->length > packet->bufLength)
-        return true;
-    const auto decoded = decode({packet->data, packet->bufLength},
-                                packet->length);
-    if (!decoded) {
-        pvrdma::rocev2::Packet malformed;
-        if (nakableShapeError(decoded.error) &&
-            routeFromMalformed(packet->data, packet->length, malformed)) {
-            queueReverseError(malformed,
-                              pvrdma::rocev2::Syndrome::InvalidRequestNak,
-                              malformed.psn);
-            scheduleTransport();
-        }
-        return true;
-    }
-    const auto &frame = decoded.packet;
-    const auto local_mac = pvrdma::transportMac(regs, companionMacWordSwap);
-    if (frame.destinationMac != local_mac)
-        return true;
+    inFlightSince = curTick();
+    transportStats.txSegmentsInFlight = inFlightSegments;
+    transportStats.txSegmentsInFlightAtReset = inFlightSegments;
+    transportStats.txMaxSegmentsInFlight = inFlightSegments;
+    transportStats.rxQueuedSegments = rxBufferedSegments;
+    transportStats.rxQueuedSegmentsAtReset = rxBufferedSegments;
+    transportStats.rxMaxQueuedSegments = rxBufferedSegments;
+    if (txBusyClass != TxFrameClass::None)
+        txBusyStart = curTick();
+}
 
-    auto *qp = pvrdma::findQueuePair(queuePairs, frame.destinationQpn);
-    if (!qp)
-        return true;
-    Gid local_gid{}, remote_gid{};
-    if (!routeGids(*qp, gids, gidValid, local_mac, local_gid, remote_gid) ||
-        !routeMatches(*qp, frame, local_mac, local_gid, remote_gid)) {
-        queueReverseError(frame, Syndrome::InvalidRequestNak, frame.psn);
-        scheduleTransport();
-        return true;
-    }
+// ------------------------------------------------------------ DMA engine
 
-    if (frame.opcode == Opcode::Acknowledge &&
-        transportWindowSegments > 1 && sendQpHandle == qp->qpHandle)
-        return handleSendResponse(frame, *qp);
-
-    if (frame.opcode == Opcode::Acknowledge) {
-        if (!transport.active() || transport.kind != pvrdma::QueueKind::Sq ||
-            transport.qpHandle != qp->qpHandle ||
-            transport.localGid != local_gid ||
-            transport.remoteGid != remote_gid)
-            return true;
-        const uint32_t distance = pvrdma::psnDistance(
-            transport.initialPsn, frame.psn);
-        const bool response_pending =
-            transport.stage == TransportState::Stage::WaitResponse ||
-            (transport.stage == TransportState::Stage::TryData &&
-             transport.retryPending);
-        if (!response_pending)
-            return true;
-        if (frame.syndrome != Syndrome::SequenceNak &&
-            distance != transport.segmentIndex)
-            return true;
-
-        cancelTransportTimer();
-        transport.retryPending = false;
-        transport.packet.reset();
-        const auto accept_current = [&] {
-            transportStats.txSegmentsAcknowledged++;
-            transportStats.txSegmentsInFlight = 0;
-            qp->attributes.sendPsn = pvrdma::advancePsn(
-                qp->attributes.sendPsn);
-            transport.livePsn = qp->attributes.sendPsn;
-            if (++transport.segmentIndex < transport.segmentCount) {
-                transport.psn = transport.livePsn;
-                transport.stage = TransportState::Stage::TryData;
-            } else {
-                transport.status = pvrdma::CompletionStatus::Success;
-                transport.stage = transport.wqe.signaled ?
-                    TransportState::Stage::WaitSendCq :
-                    TransportState::Stage::WriteSqConsumer;
-            }
-        };
-        if (!revalidateTransport(true)) {
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-        } else if (frame.syndrome == Syndrome::Ack) {
-            transport.lastAckMsn = frame.msn;
-            accept_current();
-        } else if (frame.syndrome == Syndrome::Rnr) {
-            if (pvrdma::useRetry(transport.rnrRetryRemaining)) {
-                transport.stage = TransportState::Stage::RetryWait;
-                armTransportTimer(TransportTimerKind::Rnr,
-                                  rnrDelay(frame.rnrTimer));
-            } else {
-                failSend(pvrdma::CompletionStatus::RnrRetryExceededError,
-                         true);
-            }
-        } else if (frame.syndrome == Syndrome::SequenceNak) {
-            const auto action = pvrdma::sequenceNakAction(
-                transport.initialPsn, transport.segmentIndex,
-                transport.segmentCount, frame.psn,
-                transport.retryRemaining);
-            if (action == pvrdma::SequenceNakAction::Advance) {
-                accept_current();
-            } else if (action == pvrdma::SequenceNakAction::Restart) {
-                transport.segmentIndex = pvrdma::psnDistance(
-                    transport.initialPsn, frame.psn);
-                transport.psn = frame.psn;
-                qp->attributes.sendPsn = frame.psn;
-                transport.livePsn = frame.psn;
-                transport.stage = TransportState::Stage::TryData;
-            } else if (action ==
-                       pvrdma::SequenceNakAction::RetryExceeded) {
-                failSend(pvrdma::CompletionStatus::RetryExceededError,
-                         true);
-            } else {
-                failSend(pvrdma::CompletionStatus::GeneralError, true);
-            }
+void
+Pvrdma::issueDma(bool write, uint64_t address, size_t size, uint8_t *data,
+                 bool payload, std::function<void()> done)
+{
+    panic_if(!size || !data || !done, "PVRDMA malformed datapath DMA");
+    if (payload) {
+        if (write) {
+            dmaStats.payloadDmaWrites++;
+            dmaStats.payloadDmaWrBytes += size;
         } else {
-            const auto status = frame.syndrome == Syndrome::InvalidRequestNak ?
-                pvrdma::CompletionStatus::RemoteInvalidRequestError :
-                frame.syndrome == Syndrome::RemoteAccessNak ?
-                    pvrdma::CompletionStatus::RemoteAccessError :
-                    pvrdma::CompletionStatus::RemoteOperationError;
-            failSend(status, true);
+            dmaStats.payloadDmaReads++;
+            dmaStats.payloadDmaRdBytes += size;
         }
-        scheduleTransport();
-        return true;
+    } else if (write) {
+        dmaStats.descDmaWrites++;
+        dmaStats.descDmaWrBytes += size;
+    } else {
+        dmaStats.descDmaReads++;
+        dmaStats.descDmaRdBytes += size;
     }
-
-    const size_t encoded_length = packet->simLength;
-    const auto record_data = [&] {
-        transportStats.rxDataFramesReceived++;
-        transportStats.rxDataEncodedBytesReceived += encoded_length;
-        transportStats.rxDataPayloadBytesReceived += frame.payload.size;
-    };
-    if (transport.active() && transport.kind == pvrdma::QueueKind::Rq &&
-        transport.stage == TransportState::Stage::WaitReceiveData) {
-        // A continuation starts payload DMA on the shared port. While the
-        // port is busy (e.g. the previous message's CQE write) or a frame is
-        // queued ahead, queue this one; runTransport() continues it in order
-        // once the port is idle.
-        if (pendingRxPacket || dmaPending() || transportDmaBusy() ||
-            queueDma.active() || completionBusy()) {
-            if (!queueReceivePacket(std::move(packet)))
-                return false;
-            record_data();
-            scheduleTransport();
-            return true;
-        }
-        record_data();
-        return handleInboundContinuation(frame);
-    }
-    if (transport.active() && transport.kind == pvrdma::QueueKind::Rq) {
-        if (receiveSegmentMatches(frame, false) ||
-            receiveSegmentMatches(frame, true)) {
-            record_data();
-            transportStats.rxDuplicateDataFrames++;
-            return true;
-        }
-        if (!queueReceivePacket(std::move(packet)))
-            return false;
-        record_data();
-        scheduleTransport();
-        return true;
-    }
-    if (transport.active()) {
-        record_data();
-        queueReverseError(frame, Syndrome::InvalidRequestNak, frame.psn);
-        scheduleTransport();
-        return true;
-    }
-    if (replayFinal(frame)) {
-        record_data();
-        transportStats.rxDuplicateDataFrames++;
-        scheduleTransport();
-        return true;
-    }
-    if (!queueReceivePacket(std::move(packet)))
-        return false;
-    record_data();
-    scheduleTransport();
-    return true;
+    dmaQueue.push_back({write, payload, address, size, data,
+                        std::move(done)});
+    if (dmaQueue.size() > dmaStats.datapathMaxQueued.value())
+        dmaStats.datapathMaxQueued = dmaQueue.size();
+    pumpDma();
 }
 
-bool
-Pvrdma::handleInboundContinuation(const pvrdma::rocev2::Packet &frame)
+void
+Pvrdma::pumpDma()
 {
-    using namespace pvrdma::rocev2;
-    const bool route = frame.destinationMac == transport.localMac &&
-        frame.sourceGid == transport.remoteGid &&
-        frame.destinationGid == transport.localGid &&
-        frame.destinationQpn == transport.localQpn;
-    if (!route) {
-        queueReverseError(frame, Syndrome::InvalidRequestNak,
-                          transport.livePsn);
-        return true;
+    while (!dmaQueue.empty() && dmaOutstanding < maxOutstandingDma) {
+        auto request = std::move(dmaQueue.front());
+        dmaQueue.pop_front();
+        ++dmaOutstanding;
+        if (dmaOutstanding > dmaStats.datapathMaxOutstanding.value())
+            dmaStats.datapathMaxOutstanding = dmaOutstanding;
+        auto *event = new EventFunctionWrapper(
+            [this, done = std::move(request.done)] {
+                panic_if(!dmaOutstanding,
+                         "PVRDMA datapath DMA completion underflow");
+                --dmaOutstanding;
+                done();
+                pumpDma();
+                kickDatapath();
+            }, name() + ".datapathDma", true);
+        // Atomic DMA moves the data inside dmaAction; complete it at this
+        // tick (as the single-flight model did), never re-entrantly.
+        const bool atomic = sys->isAtomicMode();
+        dmaPort.dmaAction(request.write ? MemCmd::WriteReq : MemCmd::ReadReq,
+                          pciToDma(request.address), request.size,
+                          atomic ? nullptr : event, request.data, 0);
+        if (atomic)
+            schedule(event, curTick());
     }
-    if (transport.stage == TransportState::Stage::WriteRqPayload &&
-        receiveSegmentMatches(frame, false)) {
-        transportStats.rxDuplicateDataFrames++;
-        return true;
-    }
-    if (receiveSegmentMatches(frame, true)) {
-        transportStats.rxDuplicateDataFrames++;
-        if (transport.stage == TransportState::Stage::WaitReceiveData) {
-            transport.responseMsn = queuePairs.entries[
-                transport.qpHandle].responderMsn;
-            transport.keepAfterControl = true;
-            prepareControl(Syndrome::Ack, frame.psn);
-        }
-        return true;
-    }
-    if (frame.psn != transport.livePsn) {
-        const uint32_t distance = pvrdma::psnDistance(
-            transport.livePsn, frame.psn);
-        if (distance < pvrdma::PsnHalfRange) {
-            transportStats.rxOutOfOrderDataFrames++;
-            transport.keepAfterControl = true;
-            prepareControl(Syndrome::SequenceNak, transport.livePsn);
-        } else {
-            transportStats.rxDuplicateDataFrames++;
-            transport.keepAfterControl = true;
-            prepareControl(Syndrome::SequenceNak, transport.livePsn);
-        }
-        return true;
-    }
-    if (transport.stage != TransportState::Stage::WaitReceiveData ||
-        !pvrdma::continuationOpcode(frame.opcode)) {
-        failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                    true, Syndrome::InvalidRequestNak);
-        return true;
-    }
-    if (frame.payload.size > transport.wqe.length ||
-        transport.totalLength > transport.wqe.length - frame.payload.size) {
-        failReceive(pvrdma::CompletionStatus::LocalLengthError,
-                    true, Syndrome::InvalidRequestNak);
-        return true;
-    }
-
-    cancelTransportTimer();
-    const size_t offset = transport.totalLength;
-    transport.psn = frame.psn;
-    transport.opcode = frame.opcode;
-    ++transport.segmentIndex;
-    transport.payload.insert(transport.payload.end(), frame.payload.data,
-                             frame.payload.data + frame.payload.size);
-    transport.totalLength += frame.payload.size;
-    if (!frame.payload.size ||
-        !beginPayloadDma(true, offset, frame.payload.size)) {
-        transport.payload.resize(offset);
-        transport.totalLength = offset;
-        failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                    true, Syndrome::RemoteOperationNak);
-    }
-    scheduleTransport();
-    return true;
 }
 
-bool
-Pvrdma::replayFinal(const pvrdma::rocev2::Packet &frame)
+void
+Pvrdma::kickDatapath()
 {
-    auto *qp = pvrdma::findQueuePair(queuePairs, frame.destinationQpn);
-    if (!qp || !pvrdma::finalOpcode(frame.opcode))
-        return false;
-    const auto &replay = qp->finalReplay;
-    if (!replay.valid || replay.qpGeneration != qp->generation ||
-        replay.localMac != frame.destinationMac ||
-        replay.localGid != frame.destinationGid ||
-        replay.remoteGid != frame.sourceGid ||
-        replay.localQpn != frame.destinationQpn ||
-        replay.finalPsn != frame.psn || replay.finalOpcode != frame.opcode ||
-        replay.finalSegmentLength != frame.payload.size)
-        return false;
-
-    transport.reset();
-    transport.kind = pvrdma::QueueKind::Rq;
-    transport.qpHandle = qp->qpHandle;
-    transport.qpGeneration = qp->generation;
-    transport.cqHandle = qp->recvCqHandle;
-    transport.cqGeneration = completionQueues.entries[
-        qp->recvCqHandle].generation;
-    transport.consumer = qp->rqConsumerHead;
-    transport.localMac = replay.localMac;
-    transport.remoteMac = replay.remoteMac;
-    transport.localGid = replay.localGid;
-    transport.remoteGid = replay.remoteGid;
-    transport.localQpn = replay.localQpn;
-    transport.remoteQpn = replay.remoteQpn;
-    transport.psn = transport.acceptedPsn = replay.finalPsn;
-    transport.livePsn = qp->attributes.receivePsn;
-    transport.opcode = transport.acceptedOpcode = replay.finalOpcode;
-    transport.acceptedSegmentLength = replay.finalSegmentLength;
-    transport.hasAcceptedSegment = true;
-    transport.responseMsn = replay.completedMsn;
-    transport.stage = TransportState::Stage::TryAck;
-    return true;
+    // Only queued work schedules the datapath: an idle scheduled event
+    // would count as transport activity and refuse the next command.
+    if (controlState == pvrdma::ControlState::Active && !datapathPaused &&
+        !datapathEvent.scheduled() &&
+        (workQps || workCqs || !controlQueue.empty() || pendingErrorPacket))
+        schedule(datapathEvent, nextCycle());
 }
+
+void
+Pvrdma::markQp(uint32_t handle)
+{
+    panic_if(!handle || handle >= pvrdma::ObjectTableEntries,
+             "PVRDMA datapath work for invalid QP handle %u", handle);
+    workQps |= uint64_t{1} << handle;
+    kickDatapath();
+}
+
+void
+Pvrdma::markCq(uint32_t handle)
+{
+    panic_if(!handle || handle >= pvrdma::ObjectTableEntries,
+             "PVRDMA datapath work for invalid CQ handle %u", handle);
+    workCqs |= uint64_t{1} << handle;
+    kickDatapath();
+}
+
+void
+Pvrdma::runDatapath()
+{
+    if (controlState != pvrdma::ControlState::Active || datapathPaused) {
+        maybeDrained();
+        return;
+    }
+    uint64_t qps = workQps;
+    workQps = 0;
+    while (qps) {
+        const uint32_t handle = lowestBit(qps);
+        qps &= qps - 1;
+        runResponder(handle);
+        runRequester(handle);
+    }
+    uint64_t cqs = workCqs;
+    workCqs = 0;
+    while (cqs) {
+        const uint32_t handle = lowestBit(cqs);
+        cqs &= cqs - 1;
+        runCq(handle);
+    }
+    pumpTx();
+    scheduleObservation();
+    maybeDrained();
+}
+
+// ------------------------------------------------------------ transmit
 
 bool
 Pvrdma::sendAccepted(EthPacketPtr packet, TxFrameClass frame_class,
                      size_t payload_bytes, bool retry)
 {
-    if (!packet || txBusyClass != TxFrameClass::None)
-        return false;
+    panic_if(!packet || txBusyClass != TxFrameClass::None,
+             "PVRDMA transmit while the port is busy");
     txBusyClass = frame_class;
     txBusyStart = curTick();
     if (!interface.sendPacket(packet)) {
@@ -1632,512 +1292,280 @@ Pvrdma::transportSendDone()
         sampleTransportSerialization();
         txBusyClass = TxFrameClass::None;
     }
-    scheduleSend();
-    scheduleTransport();
+    pumpTx();
+    maybeDrained();
 }
 
-bool
-Pvrdma::revalidateSendWqe(const SendWqeState &send) const
-{
-    if (controlState != pvrdma::ControlState::Active ||
-        !send.qpHandle || send.qpHandle >= pvrdma::ObjectTableEntries ||
-        !send.leaseHeld)
-        return false;
-    const auto &qp = queuePairs.entries[send.qpHandle];
-    if (!qp.valid || qp.qpHandle != send.qpHandle ||
-        qp.generation != send.qpGeneration ||
-        qp.state != pvrdma::QpState::ReadyToSend ||
-        qp.qpn != send.localQpn ||
-        qp.attributes.destinationQpNumber != send.remoteQpn ||
-        qp.sendCqHandle != send.cqHandle || storedMac(qp) != send.remoteMac)
-        return false;
-    pvrdma::rocev2::Gid local_gid{}, remote_gid{};
-    if (!routeGids(qp, gids, gidValid, send.localMac,
-                   local_gid, remote_gid) || local_gid != send.localGid ||
-        remote_gid != send.remoteGid)
-        return false;
-    const auto &lease = send.lease;
-    if (!lease.slot || lease.slot >= pvrdma::ObjectTableEntries)
-        return false;
-    const auto &mr = memoryRegions.entries[lease.slot];
-    return mr.valid && mr.generation == lease.generation &&
-        mr.mrHandle == send.wqe.lkey && mr.lkey == send.wqe.lkey &&
-        mr.pdHandle == qp.pdHandle && mr.activeReferences;
-}
-
-bool
-Pvrdma::findSendSegment(uint32_t psn, size_t &wqe_index,
-                        uint16_t &segment_index) const
-{
-    for (size_t i = 0; i < sendWqes.size(); ++i) {
-        const auto &send = sendWqes[i];
-        const uint32_t distance = pvrdma::psnDistance(send.initialPsn, psn);
-        if (distance < send.sentSegments) {
-            wqe_index = i;
-            segment_index = distance;
-            return true;
-        }
-    }
-    return false;
-}
-
-void
-Pvrdma::scheduleSend()
-{
-    if (transportPaused || controlState != pvrdma::ControlState::Active ||
-        txBusyClass != TxFrameClass::None || sendRnrWait ||
-        sendEvent.scheduled() || sendWqes.empty() ||
-        (sendPipelineFailed && !sendRetryActive))
-        return;
-    if (sendPacket || sendRetryActive ||
-        sendSegmentsInFlight() < transportWindowSegments)
-        schedule(sendEvent, nextCycle());
-}
-
-void
-Pvrdma::runSend()
+EthPacketPtr
+Pvrdma::encodeControl(uint32_t handle)
 {
     using namespace pvrdma::rocev2;
-    if (transportPaused || controlState != pvrdma::ControlState::Active ||
-        txBusyClass != TxFrameClass::None || sendRnrWait ||
-        sendWqes.empty() || (sendPipelineFailed && !sendRetryActive))
-        return;
+    const auto &qp = queuePairs.entries[handle];
+    const auto &control = responders[handle].control;
+    Route route;
+    panic_if(!qp.valid || !currentRoute(qp, route),
+             "PVRDMA control frame for unroutable QP %u", handle);
+    pvrdma::rocev2::Packet frame;
+    frame.destinationMac = route.remoteMac;
+    frame.sourceMac = route.localMac;
+    frame.destinationGid = route.remoteGid;
+    frame.sourceGid = route.localGid;
+    frame.destinationQpn = route.remoteQpn;
+    frame.psn = control.psn;
+    frame.trafficClass = route.trafficClass;
+    frame.flowLabel = route.flowLabel;
+    frame.hopLimit = route.hopLimit;
+    frame.sourcePort = udpSourcePort(frame.flowLabel, route.localQpn,
+                                     route.remoteQpn);
+    frame.opcode = Opcode::Acknowledge;
+    frame.ackRequest = false;
+    frame.syndrome = control.syndrome;
+    frame.ackCredit = 31;
+    frame.rnrTimer = control.syndrome == Syndrome::Rnr ?
+        qp.attributes.minRnrTimer : 0;
+    frame.msn = qp.responderMsn;
+    auto packet = std::make_shared<EthPacketData>(encodedSize(frame));
+    const auto encoded = encode(frame, {packet->data, packet->bufLength});
+    panic_if(!encoded, "PVRDMA failed to encode a control frame");
+    packet->length = packet->simLength = encoded.size;
+    return packet;
+}
 
-    if (!sendPacket) {
-        size_t wqe_index = 0;
-        uint16_t segment_index = 0;
-        bool retry = sendRetryActive;
-        if (retry) {
-            if (sendRetryPsn == sendRetryEndPsn) {
-                sendRetryActive = false;
-                armSendAckTimer();
-                retry = false;
-            } else if (!findSendSegment(sendRetryPsn, wqe_index,
-                                        segment_index)) {
-                failSendPipeline(0,
-                    pvrdma::CompletionStatus::GeneralError);
-                return;
-            }
+const Pvrdma::SendEntry *
+Pvrdma::findSendEntry(const Requester &rq, uint32_t psn,
+                      uint16_t &segment) const
+{
+    for (const auto &entry : rq.entries) {
+        if (!entry.loaded)
+            return nullptr;
+        const uint32_t distance = pvrdma::psnDistance(entry.initialPsn, psn);
+        if (distance < entry.segmentCount) {
+            segment = distance;
+            return &entry;
         }
-        if (!retry) {
-            if (sendSegmentsInFlight() >= transportWindowSegments)
-                return;
-            const auto entry = std::find_if(
-                sendWqes.begin(), sendWqes.end(), [](const auto &send) {
-                    return !send.terminalQpError &&
-                        send.sentSegments < send.segmentCount;
-                });
-            if (entry == sendWqes.end()) {
-                scheduleTransport();
-                return;
-            }
-            wqe_index = std::distance(sendWqes.begin(), entry);
-            segment_index = entry->sentSegments;
-        }
-
-        auto &send = sendWqes[wqe_index];
-        if (!revalidateSendWqe(send)) {
-            failSendPipeline(wqe_index,
-                pvrdma::CompletionStatus::GeneralError);
-            return;
-        }
-        const size_t offset = size_t{segment_index} * pvrdma::FixedMtu;
-        const size_t length = send.wqe.length == 0 ? 0 :
-            std::min<size_t>(pvrdma::FixedMtu,
-                             send.wqe.length - offset);
-        pvrdma::rocev2::Packet frame;
-        frame.destinationMac = send.remoteMac;
-        frame.sourceMac = send.localMac;
-        frame.destinationGid = send.remoteGid;
-        frame.sourceGid = send.localGid;
-        frame.opcode = pvrdma::sendOpcode(segment_index,
-                                           send.segmentCount);
-        frame.ackRequest = true;
-        frame.destinationQpn = send.remoteQpn;
-        frame.psn = (send.initialPsn + segment_index) &
-            pvrdma::rocev2::Field24Mask;
-        const auto &route = queuePairs.entries[
-            send.qpHandle].attributes.addressHandle.globalRoute;
-        frame.trafficClass = route.trafficClass;
-        frame.flowLabel = route.flowLabel;
-        frame.hopLimit = route.hopLimit ? route.hopLimit : 0xff;
-        frame.sourcePort = udpSourcePort(frame.flowLabel, send.localQpn,
-                                         send.remoteQpn);
-        frame.payload = {length ? send.payload.data() + offset : nullptr,
-                         length};
-        const size_t size = encodedSize(frame);
-        sendPacket = std::make_shared<EthPacketData>(size);
-        const auto encoded = encode(
-            frame, {sendPacket->data, sendPacket->bufLength});
-        if (!encoded) {
-            sendPacket.reset();
-            failSendPipeline(wqe_index,
-                pvrdma::CompletionStatus::GeneralError);
-            return;
-        }
-        sendPacket->length = sendPacket->simLength = encoded.size;
-        sendPacketPsn = frame.psn;
-        sendPacketWqeIndex = wqe_index;
-        sendPacketSegmentIndex = segment_index;
-        sendPacketPayloadBytes = length;
-        sendPacketRetry = retry;
     }
+    return nullptr;
+}
 
+Pvrdma::SendEntry *
+Pvrdma::findSendEntry(Requester &rq, uint32_t psn, uint16_t &segment)
+{
+    return const_cast<SendEntry *>(
+        static_cast<const Pvrdma *>(this)->findSendEntry(rq, psn, segment));
+}
+
+Pvrdma::SendEntry *
+Pvrdma::sendEntryAt(Requester &rq, uint32_t consumer)
+{
+    for (auto &entry : rq.entries)
+        if (entry.consumer == consumer)
+            return &entry;
+    panic("PVRDMA SQ entry %u vanished with work outstanding", consumer);
+}
+
+bool
+Pvrdma::sendable(uint32_t handle) const
+{
+    const auto &rq = requesters[handle];
+    if (!rq.open || rq.rnrWait)
+        return false;
+    if (rq.retrying)
+        return rq.retryPsn != rq.retryEndPsn;
+    const auto &qp = queuePairs.entries[handle];
+    if (pvrdma::psnDistance(qp.attributes.sendPsn, rq.txPsn) >=
+        transportWindowSegments)
+        return false;
+    uint16_t segment = 0;
+    const auto *entry = findSendEntry(rq, rq.txPsn, segment);
+    if (!entry || entry->failed || entry->discard)
+        return false;
+    const size_t end = std::min<size_t>(
+        entry->wqe.length, size_t{segment + 1u} * pvrdma::FixedMtu);
+    return entry->readyBytes >= end;
+}
+
+EthPacketPtr
+Pvrdma::encodeData(uint32_t handle, size_t &payload_bytes, bool &retry)
+{
+    using namespace pvrdma::rocev2;
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    retry = rq.retrying;
+    const uint32_t psn = retry ? rq.retryPsn : rq.txPsn;
+    uint16_t segment = 0;
+    const auto *entry = findSendEntry(rq, psn, segment);
+    panic_if(!entry, "PVRDMA transmit PSN %#x has no loaded WQE", psn);
+    Route route;
+    panic_if(!qp.valid || qp.state != pvrdma::QpState::ReadyToSend ||
+                 !currentRoute(qp, route),
+             "PVRDMA DATA for QP %u that left RTS while busy", handle);
+    const size_t offset = size_t{segment} * pvrdma::FixedMtu;
+    const size_t length = entry->wqe.length == 0 ? 0 :
+        std::min<size_t>(pvrdma::FixedMtu, entry->wqe.length - offset);
+    pvrdma::rocev2::Packet frame;
+    frame.destinationMac = route.remoteMac;
+    frame.sourceMac = route.localMac;
+    frame.destinationGid = route.remoteGid;
+    frame.sourceGid = route.localGid;
+    frame.opcode = pvrdma::sendOpcode(segment, entry->segmentCount);
+    // Ask for an immediate ACK at each WQE end and whenever this segment
+    // fills the window; the responder coalesces the rest.
+    frame.ackRequest = segment + 1 == entry->segmentCount ||
+        (retry ? pvrdma::advancePsn(psn) == rq.retryEndPsn :
+                 pvrdma::psnDistance(qp.attributes.sendPsn, psn) + 1 >=
+                     transportWindowSegments);
+    frame.destinationQpn = route.remoteQpn;
+    frame.psn = psn;
+    frame.trafficClass = route.trafficClass;
+    frame.flowLabel = route.flowLabel;
+    frame.hopLimit = route.hopLimit;
+    frame.sourcePort = udpSourcePort(frame.flowLabel, route.localQpn,
+                                     route.remoteQpn);
+    frame.payload = {length ? entry->payload->data() + offset : nullptr,
+                     length};
+    auto packet = std::make_shared<EthPacketData>(encodedSize(frame));
+    const auto encoded = encode(frame, {packet->data, packet->bufLength});
+    panic_if(!encoded, "PVRDMA failed to encode a DATA frame");
+    packet->length = packet->simLength = encoded.size;
+    payload_bytes = length;
+    return packet;
+}
+
+void
+Pvrdma::commitData(uint32_t handle, bool retry, size_t payload_bytes)
+{
+    auto &rq = requesters[handle];
+    transportStats.txQpPayloadBytes[handle] += payload_bytes;
+    if (retry) {
+        rq.retryPsn = pvrdma::advancePsn(rq.retryPsn);
+        if (rq.retryPsn == rq.retryEndPsn) {
+            rq.retrying = false;
+            armRequesterTimer(handle);
+        }
+        return;
+    }
+    uint16_t segment = 0;
+    auto *entry = findSendEntry(rq, rq.txPsn, segment);
+    panic_if(!entry || entry->sentSegments != segment,
+             "PVRDMA sent a DATA segment out of WQE order");
+    ++entry->sentSegments;
+    rq.txPsn = pvrdma::advancePsn(rq.txPsn);
+    setInFlight(1);
+    if (!rq.timer->scheduled())
+        armRequesterTimer(handle);
+}
+
+void
+Pvrdma::pumpTx()
+{
+    if (txBusyClass != TxFrameClass::None ||
+        controlState != pvrdma::ControlState::Active)
+        return;
+    const bool work = pendingErrorPacket || !controlQueue.empty() ||
+        std::any_of(requesters.begin(), requesters.end(),
+                    [](const auto &rq) { return rq.open; });
+    if (!work)
+        return;
     if (!interface.getPeer()) {
-        sendPacket.reset();
-        failSendPipeline(sendPacketWqeIndex,
-            pvrdma::CompletionStatus::GeneralError);
-        return;
-    }
-    if (!sendAccepted(sendPacket, TxFrameClass::Data,
-                      sendPacketPayloadBytes, sendPacketRetry))
-        return;
-
-    auto &send = sendWqes[sendPacketWqeIndex];
-    const uint64_t before = sendSegmentsInFlight();
-    if (sendPacketRetry) {
-        sendRetryPsn = pvrdma::advancePsn(sendRetryPsn);
-        if (sendRetryPsn == sendRetryEndPsn) {
-            sendRetryActive = false;
-            armSendAckTimer();
+        // An unconnected port completes every SEND it would transmit with
+        // a terminal GeneralError; responses have nowhere to go.
+        pendingErrorPacket.reset();
+        for (const uint32_t handle : controlQueue)
+            responders[handle].control.pending = false;
+        controlQueue.clear();
+        for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+             ++handle) {
+            if (!sendable(handle))
+                continue;
+            auto &rq = requesters[handle];
+            uint16_t segment = 0;
+            auto *entry = findSendEntry(
+                rq, rq.retrying ? rq.retryPsn : rq.txPsn, segment);
+            failRequester(handle, *entry,
+                          pvrdma::CompletionStatus::GeneralError);
         }
-    } else {
-        panic_if(send.sentSegments != sendPacketSegmentIndex,
-                 "PVRDMA sent a DATA segment out of WQE order");
-        ++send.sentSegments;
-        const uint64_t current = before + 1;
-        transportStats.txSegmentsInFlight = current;
-        if (current > transportStats.txMaxSegmentsInFlight.value())
-            transportStats.txMaxSegmentsInFlight = current;
-        if (!before)
-            armSendAckTimer();
-    }
-    sendPacket.reset();
-    scheduleTransport();
-}
-
-void
-Pvrdma::scheduleTransport()
-{
-    if (transportPaused || controlState != pvrdma::ControlState::Active ||
-        transportDmaBusy() || queueDma.active() || completionBusy() ||
-        dmaPending() || observationQueued() ||
-        (transport.completionBackpressured && !pendingErrorPacket) ||
-        transportEvent.scheduled())
-        return;
-    if (transport.active() || pendingRxPacket || pendingErrorPacket ||
-        runnableSq())
-        schedule(transportEvent, nextCycle());
-}
-
-bool
-Pvrdma::startSendLoad()
-{
-    if (transportWindowSegments == 1 ||
-        transport.kind != pvrdma::QueueKind::Sq || transport.sendLoading ||
-        sendPipelineFailed || sendWqes.size() >= 2 ||
-        !transport.qpHandle ||
-        transport.qpHandle >= pvrdma::ObjectTableEntries)
-        return false;
-    auto &qp = queuePairs.entries[transport.qpHandle];
-    uint32_t &consumer = sqFetchHead[transport.qpHandle];
-    if (consumer == qp.sqProducerTail)
-        return false;
-
-    SendWqeState send;
-    send.qpHandle = transport.qpHandle;
-    send.qpGeneration = transport.qpGeneration;
-    send.cqHandle = transport.cqHandle;
-    send.cqGeneration = transport.cqGeneration;
-    send.consumer = consumer;
-    send.nextConsumer = pvrdma::ringAdvance(
-        consumer, qp.capabilities.maxSendWr);
-    send.consumerLe = htole(send.nextConsumer);
-    send.localMac = transport.localMac;
-    send.remoteMac = transport.remoteMac;
-    send.localGid = transport.localGid;
-    send.remoteGid = transport.remoteGid;
-    send.localQpn = transport.localQpn;
-    send.remoteQpn = transport.remoteQpn;
-    send.retryRemaining = qp.attributes.retryCount;
-    send.rnrRetryRemaining = qp.attributes.rnrRetry;
-    if (!pvrdma::wqeAddress(qp, pvrdma::QueueKind::Sq, consumer,
-                            send.wqeAddress)) {
-        consumer = send.nextConsumer;
-        sendWqes.push_back(std::move(send));
-        failSendPipeline(sendWqes.size() - 1,
-            pvrdma::CompletionStatus::GeneralError);
-        return true;
-    }
-    consumer = send.nextConsumer;
-    sendWqes.push_back(std::move(send));
-    transport.sendLoading = true;
-    transport.stage = TransportState::Stage::ReadSqWqe;
-    auto &loading = sendWqes.back();
-    startTransportDma(false, loading.wqeAddress, loading.sqSlot.size(),
-                      loading.sqSlot.data());
-    return true;
-}
-
-void
-Pvrdma::finishSendLoad(pvrdma::CompletionStatus status)
-{
-    transport.sendLoading = false;
-    if (status != pvrdma::CompletionStatus::Success) {
-        failSendPipeline(sendWqes.empty() ? 0 : sendWqes.size() - 1,
-                         status);
         return;
     }
-    transport.stage = TransportState::Stage::TryData;
-    scheduleSend();
-    scheduleTransport();
-}
-
-void
-Pvrdma::startSendRetirement()
-{
-    if (sendWqes.empty() || !sendWqes.front().readyToRetire())
-        return;
-    auto &send = sendWqes.front();
-    transport.kind = pvrdma::QueueKind::Sq;
-    transport.qpHandle = send.qpHandle;
-    transport.qpGeneration = send.qpGeneration;
-    transport.cqHandle = send.cqHandle;
-    transport.cqGeneration = send.cqGeneration;
-    transport.consumer = send.consumer;
-    transport.nextConsumer = send.nextConsumer;
-    transport.consumerLe = send.consumerLe;
-    transport.wqe = send.wqe;
-    transport.lease = send.lease;
-    transport.leaseHeld = send.leaseHeld;
-    transport.localMac = send.localMac;
-    transport.remoteMac = send.remoteMac;
-    transport.localGid = send.localGid;
-    transport.remoteGid = send.remoteGid;
-    transport.localQpn = send.localQpn;
-    transport.remoteQpn = send.remoteQpn;
-    transport.initialPsn = send.initialPsn;
-    transport.segmentCount = send.segmentCount;
-    transport.segmentIndex = send.ackedSegments;
-    transport.livePsn = queuePairs.entries[
-        send.qpHandle].attributes.sendPsn;
-    transport.retryRemaining = send.retryRemaining;
-    transport.rnrRetryRemaining = send.rnrRetryRemaining;
-    transport.lastAckMsn = send.lastAckMsn;
-    transport.status = send.status;
-    transport.terminalQpError = send.terminalQpError;
-    transport.stage = (send.wqe.signaled || send.terminalQpError) ?
-        TransportState::Stage::WaitSendCq :
-        TransportState::Stage::WriteSqConsumer;
-    if (transport.stage == TransportState::Stage::WaitSendCq)
-        submitTransportCompletion();
-    else
-        publishConsumer(pvrdma::QueueKind::Sq);
-}
-
-void
-Pvrdma::failSendPipeline(size_t wqe_index,
-                         pvrdma::CompletionStatus status)
-{
-    if (sendWqes.empty()) {
-        transport.reset();
-        sendQpHandle = 0;
+    if (pendingErrorPacket) {
+        if (sendAccepted(pendingErrorPacket, TxFrameClass::Control))
+            pendingErrorPacket.reset();
         return;
     }
-    wqe_index = std::min(wqe_index, sendWqes.size() - 1);
-    // A suffix failure does not own the accepted prefix's retry timer.
-    uint64_t prefix_in_flight = 0;
-    for (size_t i = 0; i < wqe_index; ++i)
-        prefix_in_flight += sendWqes[i].sentSegments -
-            sendWqes[i].ackedSegments;
-    if (prefix_in_flight) {
-        const auto &qp = queuePairs.entries[sendQpHandle];
-        sendRetryEndPsn = (qp.attributes.sendPsn + prefix_in_flight) &
-            pvrdma::rocev2::Field24Mask;
-        if (sendRetryActive && pvrdma::psnDistance(
-                qp.attributes.sendPsn, sendRetryPsn) >= prefix_in_flight)
-            sendRetryPsn = qp.attributes.sendPsn;
-        sendRetryActive &= sendRetryPsn != sendRetryEndPsn;
-    } else {
-        cancelTransportTimer();
-        sendRetryActive = false;
-        sendRnrWait = false;
-    }
-    sendPipelineFailed = true;
-    sendPacket.reset();
-    auto &failed = sendWqes[wqe_index];
-    failed.status = status;
-    failed.terminalQpError = true;
-    const bool loading_later = transport.sendLoading &&
-        wqe_index + 1 < sendWqes.size();
-    const bool retiring = !transport.sendLoading && !sendWqes.empty() &&
-        transport.kind == pvrdma::QueueKind::Sq &&
-        transport.consumer == sendWqes.front().consumer &&
-        (transport.stage == TransportState::Stage::WaitSendCq ||
-         transport.stage == TransportState::Stage::WriteSqConsumer);
-    sendAbortLoading |= loading_later;
-    uint64_t abandoned = 0;
-    for (size_t i = wqe_index; i < sendWqes.size(); ++i)
-        abandoned += sendWqes[i].sentSegments -
-            sendWqes[i].ackedSegments;
-    transportStats.txSegmentsAbandoned += abandoned;
-    transportStats.txSegmentsInFlight =
-        sendSegmentsInFlight() - abandoned;
-    failed.sentSegments = failed.ackedSegments;
-    if (!loading_later) {
-        while (sendWqes.size() > wqe_index + 1) {
-            auto &send = sendWqes.back();
-            if (send.leaseHeld) {
-                panic_if(!pvrdma::releaseMr(memoryRegions, send.lease),
-                         "PVRDMA failed pipeline lost a later MR lease");
-            }
-            sendWqes.pop_back();
+    while (!controlQueue.empty()) {
+        const uint32_t handle = controlQueue.front();
+        auto &control = responders[handle].control;
+        if (!control.pending) {
+            controlQueue.pop_front();
+            continue;
         }
-    }
-    // Active loading and retirement callbacks still own transport's DMA
-    // identity and backing storage until their callback completes.
-    if (!transport.sendLoading && !retiring)
-        transport.reset();
-    if (prefix_in_flight && !sendRnrWait && !sendRetryActive &&
-        !transportTimerEvent.scheduled())
-        armSendAckTimer();
-    scheduleTransport();
-}
-
-void
-Pvrdma::armSendAckTimer()
-{
-    if (sendRnrWait || sendRetryActive || !sendSegmentsInFlight() ||
-        !sendQpHandle)
+        if (!sendAccepted(encodeControl(handle), TxFrameClass::Control))
+            return;
+        control.pending = false;
+        controlQueue.pop_front();
         return;
-    const auto &qp = queuePairs.entries[sendQpHandle];
-    const Tick delay = ackDelay(qp.attributes.timeout);
-    if (delay)
-        armTransportTimer(TransportTimerKind::Ack, delay);
-}
-
-bool
-Pvrdma::selectSend()
-{
-    // ponytail: one device-wide QP flight; the window pipelines WQEs only
-    // within that selected QP.
-    if (transportWindowSegments > 1) {
-        uint32_t handle = sendQpHandle;
-        if (!handle) {
-            const uint32_t first = observationCursor %
-                pvrdma::ObjectTableEntries;
-            for (uint32_t i = 0; i < pvrdma::ObjectTableEntries; ++i) {
-                const uint32_t candidate = (first + i) %
-                    pvrdma::ObjectTableEntries;
-                if (!candidate)
-                    continue;
-                const auto &qp = queuePairs.entries[candidate];
-                if (qp.valid && qp.state == pvrdma::QpState::ReadyToSend &&
-                    qp.sqProducerTail != qp.sqConsumerHead) {
-                    handle = sendQpHandle = candidate;
-                    sqFetchHead[handle] = qp.sqConsumerHead;
-                    sendNextPsn = qp.attributes.sendPsn;
-                    observationCursor = (handle + 1) %
-                        pvrdma::ObjectTableEntries;
-                    break;
-                }
-            }
-        }
-        if (!handle)
-            return false;
-        auto &qp = queuePairs.entries[handle];
-        if (!qp.valid || qp.state != pvrdma::QpState::ReadyToSend ||
-            qp.qpHandle != handle) {
-            if (!sendWqes.empty())
-                failSendPipeline(0,
-                    pvrdma::CompletionStatus::GeneralError);
-            return false;
-        }
-        transport.reset();
-        transport.kind = pvrdma::QueueKind::Sq;
-        transport.qpHandle = handle;
-        transport.qpGeneration = qp.generation;
-        transport.cqHandle = qp.sendCqHandle;
-        transport.cqGeneration = completionQueues.entries[
-            qp.sendCqHandle].generation;
-        transport.localMac = pvrdma::transportMac(
-            regs, companionMacWordSwap);
-        transport.remoteMac = storedMac(qp);
-        transport.localQpn = qp.qpn;
-        transport.remoteQpn = qp.attributes.destinationQpNumber;
-        transport.livePsn = qp.attributes.sendPsn;
-        if (!routeGids(qp, gids, gidValid, transport.localMac,
-                       transport.localGid, transport.remoteGid) ||
-            !pvrdma::validQpn(transport.localQpn) ||
-            !pvrdma::validQpn(transport.remoteQpn)) {
-            SendWqeState failed;
-            failed.qpHandle = handle;
-            failed.qpGeneration = qp.generation;
-            failed.cqHandle = qp.sendCqHandle;
-            failed.cqGeneration = transport.cqGeneration;
-            failed.consumer = sqFetchHead[handle];
-            failed.nextConsumer = pvrdma::ringAdvance(
-                failed.consumer, qp.capabilities.maxSendWr);
-            failed.wqe.kind = pvrdma::QueueKind::Sq;
-            sendWqes.push_back(std::move(failed));
-            sqFetchHead[handle] = sendWqes.back().nextConsumer;
-            transport.reset();
-            failSendPipeline(sendWqes.size() - 1,
-                pvrdma::CompletionStatus::GeneralError);
-            return true;
-        }
-        if (startSendLoad())
-            return true;
-        transport.reset();
-        return false;
     }
-
-    const uint32_t first = observationCursor % pvrdma::ObjectTableEntries;
     for (uint32_t i = 0; i < pvrdma::ObjectTableEntries; ++i) {
-        const uint32_t handle = (first + i) % pvrdma::ObjectTableEntries;
-        if (!handle)
+        const uint32_t handle = (dataCursor + i) %
+            pvrdma::ObjectTableEntries;
+        if (!handle || !sendable(handle))
             continue;
-        auto &qp = queuePairs.entries[handle];
-        if (!qp.valid || qp.state != pvrdma::QpState::ReadyToSend ||
-            qp.sqProducerTail == qp.sqConsumerHead)
-            continue;
-        transport.reset();
-        transport.kind = pvrdma::QueueKind::Sq;
-        transport.stage = TransportState::Stage::ReadSqWqe;
-        transport.qpHandle = handle;
-        transport.qpGeneration = qp.generation;
-        transport.cqHandle = qp.sendCqHandle;
-        transport.cqGeneration = completionQueues.entries[
-            qp.sendCqHandle].generation;
-        transport.consumer = qp.sqConsumerHead;
-        transport.nextConsumer = pvrdma::ringAdvance(
-            transport.consumer, qp.capabilities.maxSendWr);
-        transport.consumerLe = htole(transport.nextConsumer);
-        transport.localMac = pvrdma::transportMac(
-            regs, companionMacWordSwap);
-        transport.remoteMac = storedMac(qp);
-        transport.localQpn = qp.qpn;
-        transport.remoteQpn = qp.attributes.destinationQpNumber;
-        transport.psn = transport.initialPsn = qp.attributes.sendPsn;
-        transport.livePsn = transport.psn;
-        transport.retryRemaining = qp.attributes.retryCount;
-        transport.rnrRetryRemaining = qp.attributes.rnrRetry;
-        observationCursor = (handle + 1) % pvrdma::ObjectTableEntries;
-        if (!routeGids(qp, gids, gidValid, transport.localMac,
-                       transport.localGid, transport.remoteGid) ||
-            !pvrdma::validQpn(transport.localQpn) ||
-            !pvrdma::validQpn(transport.remoteQpn) ||
-            !pvrdma::wqeAddress(qp, pvrdma::QueueKind::Sq,
-                                transport.consumer,
-                                transport.wqeAddress)) {
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-            return true;
-        }
-        startTransportDma(false, transport.wqeAddress,
-                          transport.sqSlot.size(), transport.sqSlot.data());
+        size_t payload_bytes = 0;
+        bool retry = false;
+        auto packet = encodeData(handle, payload_bytes, retry);
+        if (!sendAccepted(packet, TxFrameClass::Data, payload_bytes, retry))
+            return;
+        commitData(handle, retry, payload_bytes);
+        dataCursor = (handle + 1) % pvrdma::ObjectTableEntries;
+        return;
+    }
+}
+
+// ------------------------------------------------------------ receive
+
+bool
+Pvrdma::recvTransportPacket(EthPacketPtr packet)
+{
+    using namespace pvrdma::rocev2;
+    if (!packet)
+        return false;
+    // EtherLink drops a frame whose recvPacket fails, so always consume.
+    if (packet->length > packet->bufLength)
+        return true;
+    if (controlState != pvrdma::ControlState::Active) {
+        transportStats.rxSegmentsDiscarded++;
         return true;
     }
-    return false;
+    const auto decoded = decode({packet->data, packet->bufLength},
+                                packet->length);
+    if (!decoded) {
+        pvrdma::rocev2::Packet malformed;
+        if (nakableShapeError(decoded.error) &&
+            routeFromMalformed(packet->data, packet->length, malformed)) {
+            queueReverseError(malformed, Syndrome::InvalidRequestNak,
+                              malformed.psn);
+            kickDatapath();
+        }
+        return true;
+    }
+    const auto &frame = decoded.packet;
+    const auto local_mac = pvrdma::transportMac(regs, companionMacWordSwap);
+    if (frame.destinationMac != local_mac)
+        return true;
+    auto *qp = pvrdma::findQueuePair(queuePairs, frame.destinationQpn);
+    if (!qp)
+        return true;
+    Gid local_gid{}, remote_gid{};
+    if (!routeGids(*qp, gids, gidValid, local_mac, local_gid, remote_gid) ||
+        !routeMatches(*qp, frame, local_mac, local_gid, remote_gid)) {
+        queueReverseError(frame, Syndrome::InvalidRequestNak, frame.psn);
+        kickDatapath();
+        return true;
+    }
+    if (frame.opcode == Opcode::Acknowledge)
+        handleResponse(frame, *qp);
+    else
+        receiveData(frame, std::move(packet), *qp);
+    return true;
 }
 
 void
@@ -2186,1050 +1614,1094 @@ Pvrdma::queueReverseError(const pvrdma::rocev2::Packet &received,
     pendingErrorPacket->length = pendingErrorPacket->simLength = encoded.size;
 }
 
-void
-Pvrdma::startInbound()
-{
-    using namespace pvrdma::rocev2;
-    if (!pendingRxPacket || transport.active())
-        return;
-    const EthPacketPtr packet = popReceivePacket();
-    const auto decoded = decode({packet->data, packet->bufLength},
-                                packet->length);
-    if (!decoded || decoded.packet.opcode == Opcode::Acknowledge)
-        return;
-    const auto &frame = decoded.packet;
-    if (replayFinal(frame)) {
-        transportStats.rxDuplicateDataFrames++;
-        scheduleTransport();
-        return;
-    }
-    auto *qp = pvrdma::findQueuePair(queuePairs, frame.destinationQpn);
-    if (!qp)
-        return;
-    const auto local_mac = pvrdma::transportMac(regs, companionMacWordSwap);
-    Gid local_gid{}, remote_gid{};
-    if (!routeGids(*qp, gids, gidValid, local_mac, local_gid, remote_gid) ||
-        !routeMatches(*qp, frame, local_mac, local_gid, remote_gid)) {
-        queueReverseError(frame, Syndrome::InvalidRequestNak, frame.psn);
-        scheduleTransport();
-        return;
-    }
-    if (!pvrdma::startingOpcode(frame.opcode)) {
-        queueReverseError(frame, Syndrome::InvalidRequestNak,
-                          qp->attributes.receivePsn);
-        scheduleTransport();
-        return;
-    }
-    if (frame.psn != qp->attributes.receivePsn) {
-        const uint32_t distance = pvrdma::psnDistance(
-            qp->attributes.receivePsn, frame.psn);
-        if (distance < pvrdma::PsnHalfRange)
-            transportStats.rxOutOfOrderDataFrames++;
-        else
-            transportStats.rxDuplicateDataFrames++;
-        queueReverseError(frame, Syndrome::SequenceNak,
-                          qp->attributes.receivePsn);
-        scheduleTransport();
-        return;
-    }
-    if (qp->rqProducerTail == qp->rqConsumerHead) {
-        queueReverseError(frame, Syndrome::Rnr, frame.psn);
-        scheduleTransport();
-        return;
-    }
-
-    transport.reset();
-    transport.kind = pvrdma::QueueKind::Rq;
-    transport.qpHandle = qp->qpHandle;
-    transport.qpGeneration = qp->generation;
-    transport.cqHandle = qp->recvCqHandle;
-    transport.cqGeneration = completionQueues.entries[
-        qp->recvCqHandle].generation;
-    transport.consumer = qp->rqConsumerHead;
-    transport.nextConsumer = pvrdma::ringAdvance(
-        transport.consumer, qp->capabilities.maxRecvWr);
-    transport.consumerLe = htole(transport.nextConsumer);
-    transport.localMac = local_mac;
-    transport.remoteMac = storedMac(*qp);
-    transport.localGid = local_gid;
-    transport.remoteGid = remote_gid;
-    transport.localQpn = qp->qpn;
-    transport.remoteQpn = qp->attributes.destinationQpNumber;
-    transport.psn = transport.initialPsn = frame.psn;
-    transport.livePsn = qp->attributes.receivePsn;
-    transport.opcode = frame.opcode;
-    transport.totalLength = frame.payload.size;
-    transport.payload.assign(frame.payload.data,
-                             frame.payload.data + frame.payload.size);
-    transport.stage = TransportState::Stage::ReadRqWqe;
-    if (!pvrdma::wqeAddress(*qp, pvrdma::QueueKind::Rq,
-                            transport.consumer, transport.wqeAddress)) {
-        prepareControl(Syndrome::RemoteOperationNak, frame.psn);
-        return;
-    }
-    startTransportDma(false, transport.wqeAddress,
-                      transport.rqSlot.size(), transport.rqSlot.data());
-}
+// ------------------------------------------------------------ requester
 
 void
-Pvrdma::startTransportDma(bool write, uint64_t address, size_t size,
-                          uint8_t *data, bool payload)
+Pvrdma::resetRequester(uint32_t handle)
 {
-    panic_if(transport.dmaBusy || dmaPending(),
-             "PVRDMA overlapping transport DMA");
-    if (payload) {
-        if (write) {
-            dmaStats.payloadDmaWrites++;
-            dmaStats.payloadDmaWrBytes += size;
-        } else {
-            dmaStats.payloadDmaReads++;
-            dmaStats.payloadDmaRdBytes += size;
+    auto &rq = requesters[handle];
+    if (rq.timer && rq.timer->scheduled())
+        deschedule(*rq.timer);
+    for (auto &entry : rq.entries) {
+        if (entry.leaseHeld) {
+            panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                     "PVRDMA requester cleanup lost an MR lease");
         }
-    } else if (write) {
-        dmaStats.descDmaWrites++;
-        dmaStats.descDmaWrBytes += size;
-    } else {
-        dmaStats.descDmaReads++;
-        dmaStats.descDmaRdBytes += size;
     }
-    transport.dmaBusy = true;
-    dmaPort.dmaAction(write ? MemCmd::WriteReq : MemCmd::ReadReq,
-                      pciToDma(address), size,
-                      sys->isAtomicMode() ? nullptr : &transportDmaEvent,
-                      data, 0);
-    if (sys->isAtomicMode())
-        transportDmaDone();
-}
-
-bool
-Pvrdma::beginPayloadDma(bool write, size_t offset, size_t length)
-{
-    if (!revalidateTransportLease() ||
-        !pvrdma::leaseRange(transport.lease, offset, length,
-                            transport.chunkIndex, transport.chunkOffset))
-        return false;
-    transport.dmaPayloadOffset = offset;
-    transport.dmaRemaining = length;
-    if (!length)
-        return true;
-    if (write)
-        ++receivePayloadDmaStarts;
-    transport.stage = write ? TransportState::Stage::WriteRqPayload :
-                              TransportState::Stage::ReadSqPayload;
-    startPayloadDma(write);
-    return true;
+    auto timer = std::move(rq.timer);
+    rq = Requester{};
+    rq.timer = std::move(timer);
 }
 
 void
-Pvrdma::startPayloadDma(bool write)
+Pvrdma::openRequester(uint32_t handle)
 {
-    if (!revalidateTransportLease() || !transport.dmaRemaining ||
-        transport.chunkIndex >= transport.lease.chunks.size()) {
-        if (transport.kind == pvrdma::QueueKind::Sq) {
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-        } else {
-            failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                        true,
-                        pvrdma::rocev2::Syndrome::RemoteOperationNak);
-        }
-        scheduleTransport();
-        return;
-    }
-    const auto &chunk = transport.lease.chunks[transport.chunkIndex];
-    transport.dmaChunkLength = std::min(
-        transport.dmaRemaining, chunk.length - transport.chunkOffset);
-    startTransportDma(write, chunk.address + transport.chunkOffset,
-                      transport.dmaChunkLength,
-                      transport.payload.data() + transport.dmaPayloadOffset,
-                      true);
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    panic_if(rq.open || rq.consumer.busy || rq.consumer.pending ||
+                 !rq.entries.empty(),
+             "PVRDMA requester %u reopened while busy", handle);
+    rq.open = true;
+    rq.failed = false;
+    rq.cqHandle = qp.sendCqHandle;
+    rq.cqGeneration = completionQueues.entries[qp.sendCqHandle].generation;
+    rq.fetchHead = qp.sqConsumerHead;
+    rq.nextPsn = rq.txPsn = qp.attributes.sendPsn;
+    rq.retrying = rq.rnrWait = false;
 }
 
 void
-Pvrdma::failSend(pvrdma::CompletionStatus status, bool qp_error)
+Pvrdma::runRequester(uint32_t handle)
 {
-    if (transportWindowSegments == 1 && sendSegmentsInFlight()) {
-        transportStats.txSegmentsAbandoned++;
-        transportStats.txSegmentsInFlight = 0;
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    if (!rq.open) {
+        if (!qp.valid || qp.state != pvrdma::QpState::ReadyToSend ||
+            qp.sqProducerTail == qp.sqConsumerHead || rq.consumer.busy ||
+            rq.consumer.pending) {
+            publishConsumer(handle, pvrdma::QueueKind::Sq);
+            return;
+        }
+        openRequester(handle);
     }
-    cancelTransportTimer();
-    transport.status = status;
-    transport.packet.reset();
-    transport.completionBackpressured = false;
-    transport.keepAfterControl = false;
-    transport.retryPending = false;
-    transport.terminalQpError = qp_error;
-    transport.stage = TransportState::Stage::WaitSendCq;
+    retireSends(handle);
+    if (rq.open)
+        fetchSendWqe(handle);
+    publishConsumer(handle, pvrdma::QueueKind::Sq);
 }
 
 void
-Pvrdma::failReceive(pvrdma::CompletionStatus status, bool send_nak,
-                    pvrdma::rocev2::Syndrome syndrome)
+Pvrdma::fetchSendWqe(uint32_t handle)
 {
-    if (!transport.rqWqeSelected) {
-        if (send_nak)
-            prepareControl(syndrome, transport.livePsn);
-        else
-            finishTransport();
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    if (rq.fetchActive || rq.failed ||
+        qp.state != pvrdma::QpState::ReadyToSend ||
+        rq.fetchHead == qp.sqProducerTail)
         return;
-    }
-    cancelTransportTimer();
-    transport.status = status;
-    transport.packet.reset();
-    transport.completionBackpressured = false;
-    transport.keepAfterControl = false;
-    transport.retryPending = false;
-    transport.terminalQpError = true;
-    if (transport.qpHandle &&
-        transport.qpHandle < pvrdma::ObjectTableEntries)
-        queuePairs.entries[transport.qpHandle].finalReplay = {};
-    if (send_nak) {
-        prepareControl(syndrome, transport.livePsn);
-    } else {
-        transport.stage = TransportState::Stage::WaitReceiveCq;
-        scheduleTransport();
-    }
-}
-
-void
-Pvrdma::prepareControl(pvrdma::rocev2::Syndrome syndrome,
-                       uint32_t response_psn)
-{
-    transport.responseSyndrome = syndrome;
-    transport.psn = response_psn;
-    transport.packet.reset();
-    if (transport.qpHandle &&
-        transport.qpHandle < pvrdma::ObjectTableEntries) {
-        transport.responseMsn = queuePairs.entries[
-            transport.qpHandle].responderMsn;
-    }
-    transport.stage = syndrome == pvrdma::rocev2::Syndrome::Ack ?
-        TransportState::Stage::TryAck :
-        syndrome == pvrdma::rocev2::Syndrome::Rnr ?
-            TransportState::Stage::TryRnr :
-            TransportState::Stage::TryError;
-    scheduleTransport();
-}
-
-bool
-Pvrdma::tryTransportPacket()
-{
-    using namespace pvrdma::rocev2;
-    const bool data = transport.stage == TransportState::Stage::TryData;
-    if (data && !revalidateTransportLease()) {
-        failSend(pvrdma::CompletionStatus::GeneralError, true);
-        scheduleTransport();
-        return false;
-    }
-    if ((transport.stage == TransportState::Stage::TryAck ||
-         transport.stage == TransportState::Stage::TryError) &&
-        transport.leaseHeld && !transport.terminalQpError &&
-        !revalidateTransportLease()) {
-        failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                    true, Syndrome::RemoteOperationNak);
-        return false;
-    }
-    if (transport.stage == TransportState::Stage::TryRnr &&
-        !revalidateTransport()) {
-        finishTransport();
-        return false;
-    }
-    const auto fail_control = [this] {
-        transport.packet.reset();
-        if (transport.kind == pvrdma::QueueKind::Rq &&
-            transport.terminalQpError) {
-            transport.stage = TransportState::Stage::WaitReceiveCq;
-        } else if (transport.kind == pvrdma::QueueKind::Rq &&
-                   transport.rqWqeSelected && transport.keepAfterControl) {
-            failReceive(pvrdma::CompletionStatus::LocalQpOperationError);
-        } else {
-            finishTransport();
-        }
-    };
-    if (!transport.packet) {
-        pvrdma::rocev2::Packet frame;
-        frame.destinationMac = transport.remoteMac;
-        frame.sourceMac = transport.localMac;
-        frame.destinationGid = transport.remoteGid;
-        frame.sourceGid = transport.localGid;
-        frame.destinationQpn = transport.remoteQpn;
-        frame.psn = transport.psn;
-        frame.trafficClass = queuePairs.entries[
-            transport.qpHandle].attributes.addressHandle.globalRoute.
-                trafficClass;
-        frame.flowLabel = queuePairs.entries[
-            transport.qpHandle].attributes.addressHandle.globalRoute.
-                flowLabel;
-        frame.hopLimit = queuePairs.entries[
-            transport.qpHandle].attributes.addressHandle.globalRoute.
-                hopLimit;
-        if (!frame.hopLimit)
-            frame.hopLimit = 0xff;
-        frame.sourcePort = udpSourcePort(frame.flowLabel,
-                                         transport.localQpn,
-                                         transport.remoteQpn);
-        if (data) {
-            const size_t offset = size_t{transport.segmentIndex} *
-                pvrdma::FixedMtu;
-            const size_t length = transport.totalLength == 0 ? 0 :
-                std::min<size_t>(pvrdma::FixedMtu,
-                                 transport.totalLength - offset);
-            frame.opcode = pvrdma::sendOpcode(transport.segmentIndex,
-                                               transport.segmentCount);
-            frame.ackRequest = true;
-            frame.payload = {length ? transport.payload.data() + offset :
-                                      nullptr,
-                             length};
-        } else {
-            frame.opcode = Opcode::Acknowledge;
-            frame.ackRequest = false;
-            frame.syndrome = transport.responseSyndrome;
-            frame.ackCredit = 31;
-            if (frame.syndrome == Syndrome::Rnr) {
-                frame.rnrTimer = queuePairs.entries[
-                    transport.qpHandle].attributes.minRnrTimer;
-            }
-            frame.msn = transport.responseMsn;
-        }
-        const size_t size = encodedSize(frame);
-        transport.packet = std::make_shared<EthPacketData>(size);
-        const auto encoded = encode(
-            frame, {transport.packet->data, transport.packet->bufLength});
-        if (!encoded) {
-            if (data)
-                failSend(pvrdma::CompletionStatus::GeneralError, true);
-            else
-                fail_control();
-            scheduleTransport();
-            return false;
-        }
-        transport.packet->length = encoded.size;
-        transport.packet->simLength = encoded.size;
-    }
-    if (!interface.getPeer()) {
-        if (data)
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-        else
-            fail_control();
-        scheduleTransport();
-        return false;
-    }
-    const size_t payload_bytes = data && transport.totalLength ?
-        std::min<size_t>(pvrdma::FixedMtu,
-            transport.totalLength - size_t{transport.segmentIndex} *
-                pvrdma::FixedMtu) : 0;
-    const bool retry = transport.retryPending;
-    if (!sendAccepted(transport.packet,
-                      data ? TxFrameClass::Data : TxFrameClass::Control,
-                      payload_bytes, retry))
-        return false;
-    transport.packet.reset();
-    if (data) {
-        if (!retry) {
-            transportStats.txSegmentsInFlight++;
-            if (transportStats.txSegmentsInFlight.value() >
-                transportStats.txMaxSegmentsInFlight.value())
-                transportStats.txMaxSegmentsInFlight =
-                    transportStats.txSegmentsInFlight.value();
-        }
-        transport.retryPending = false;
-        transport.stage = TransportState::Stage::WaitResponse;
-        const auto &qp = queuePairs.entries[transport.qpHandle];
-        const Tick delay = ackDelay(qp.attributes.timeout);
-        if (delay)
-            armTransportTimer(TransportTimerKind::Ack, delay);
-    } else if (transport.kind == pvrdma::QueueKind::Rq &&
-               transport.terminalQpError) {
-        transport.stage = TransportState::Stage::WaitReceiveCq;
-        scheduleTransport();
-    } else if (transport.keepAfterControl) {
-        transport.keepAfterControl = false;
-        transport.stage = TransportState::Stage::WaitReceiveData;
-        if (transport.kind == pvrdma::QueueKind::Rq &&
-            transport.hasAcceptedSegment &&
-            !pvrdma::finalOpcode(transport.acceptedOpcode)) {
-            armTransportTimer(TransportTimerKind::ReceiveIdle,
-                              ackDelay(ReceiveIdleTimeoutEncoding));
-        }
-        scheduleTransport();
-    } else {
-        finishTransport();
-    }
-    return true;
-}
-
-void
-Pvrdma::submitTransportCompletion()
-{
-    if (!revalidateTransport(true)) {
-        if (transport.kind == pvrdma::QueueKind::Sq)
-            finishTransport();
-        else
-            prepareControl(pvrdma::rocev2::Syndrome::RemoteOperationNak,
-                           transport.livePsn);
+    uint64_t queued = 0;
+    for (const auto &entry : rq.entries)
+        queued += entry.segmentCount - entry.ackedSegments;
+    if (queued >= transportWindowSegments ||
+        rq.entries.size() >= qp.capabilities.maxSendWr)
         return;
-    }
-    pvrdma::CompletionRecord record;
-    record.cqHandle = transport.cqHandle;
-    record.qpHandle = transport.qpHandle;
-    record.cqGeneration = transport.cqGeneration;
-    record.qpGeneration = transport.qpGeneration;
-    record.workRequestId = transport.wqe.workRequestId;
-    record.opcode = transport.kind == pvrdma::QueueKind::Sq ?
-        pvrdma::CompletionOpcode::Send : pvrdma::CompletionOpcode::Receive;
-    record.status = transport.status;
-    if (transport.kind == pvrdma::QueueKind::Rq) {
-        record.byteLength = transport.totalLength;
-        record.sourceQp = transport.remoteQpn;
-    }
-    const auto result = submitCompletion(record, [this](auto completed) {
-        transportCompletionDone(completed);
-    });
-    if (result == pvrdma::CompletionSubmitResult::Busy)
-        scheduleObservation();
-    else if (result == pvrdma::CompletionSubmitResult::Rejected)
-        transportCompletionDone(result);
-}
-
-void
-Pvrdma::transportCompletionDone(pvrdma::CompletionSubmitResult result)
-{
-    if (!transport.active())
-        return;
-    const auto expected = transport.kind == pvrdma::QueueKind::Sq ?
-        TransportState::Stage::WaitSendCq :
-        TransportState::Stage::WaitReceiveCq;
-    if (transport.stage != expected)
-        return;
-    if (result == pvrdma::CompletionSubmitResult::Backpressured) {
-        transport.completionBackpressured = true;
-        return;
-    }
-    if (result == pvrdma::CompletionSubmitResult::Rejected) {
-        if (revalidateTransport(true)) {
-            transport.completionBackpressured = true;
-        } else {
-            finishTransport();
-        }
-        return;
-    }
-    if (result != pvrdma::CompletionSubmitResult::Published)
-        return;
-    if (transport.kind == pvrdma::QueueKind::Sq) {
-        transport.stage = TransportState::Stage::WriteSqConsumer;
-    } else {
-        panic_if(!revalidateTransport(true),
-                 "PVRDMA receive completion lost its QP");
-        transport.stage = TransportState::Stage::WriteRqConsumer;
-    }
-    scheduleTransport();
-}
-
-void
-Pvrdma::publishConsumer(pvrdma::QueueKind kind)
-{
-    if (!revalidateTransport() ||
-        (transport.leaseHeld && !transport.terminalQpError &&
-         !revalidateTransportLease())) {
-        if (kind == pvrdma::QueueKind::Sq)
-            finishTransport();
-        else
-            prepareControl(pvrdma::rocev2::Syndrome::RemoteOperationNak,
-                           transport.livePsn);
-        return;
-    }
+    SendEntry entry;
+    entry.consumer = rq.fetchHead;
+    entry.nextConsumer = pvrdma::ringAdvance(rq.fetchHead,
+                                             qp.capabilities.maxSendWr);
     uint64_t address = 0;
-    if (!pvrdma::queueConsumerAddress(
-            queuePairs.entries[transport.qpHandle], kind, address)) {
-        if (kind == pvrdma::QueueKind::Sq)
-            failSend();
-        else
-            prepareControl(pvrdma::rocev2::Syndrome::RemoteOperationNak,
-                           transport.livePsn);
+    panic_if(!pvrdma::wqeAddress(qp, pvrdma::QueueKind::Sq, entry.consumer,
+                                 address),
+             "PVRDMA validated QP %u has no SQ WQE address", handle);
+    rq.fetchHead = entry.nextConsumer;
+    entry.dmaInFlight = 1;
+    rq.entries.push_back(std::move(entry));
+    rq.fetchActive = true;
+    auto &fetching = rq.entries.back();
+    const uint32_t consumer = fetching.consumer;
+    issueDma(false, address, fetching.slot.size(), fetching.slot.data(),
+             false, [this, handle, consumer] {
+                 sendWqeFetched(handle, consumer);
+             });
+}
+
+void
+Pvrdma::sendWqeFetched(uint32_t handle, uint32_t consumer)
+{
+    auto &rq = requesters[handle];
+    auto &entry = *sendEntryAt(rq, consumer);
+    --entry.dmaInFlight;
+    rq.fetchActive = false;
+    markQp(handle);
+    if (entry.discard)
+        return;
+    auto &qp = queuePairs.entries[handle];
+    Route route;
+    pvrdma::SendWqeHeader header{};
+    std::memcpy(&header, entry.slot.data(), sizeof(header));
+    entry.wqe.workRequestId = letoh(header.workRequestId);
+    if (!currentRoute(qp, route) ||
+        !pvrdma::decodeSqWqe(qp, entry.slot, entry.wqe) ||
+        !pvrdma::segmentGeometry(entry.wqe.length, entry.segmentCount) ||
+        !pvrdma::acquireLocalMr(memoryRegions, qp, pvrdma::QueueKind::Sq,
+                                entry.wqe.lkey, entry.wqe.address,
+                                entry.wqe.length, entry.lease)) {
+        failRequester(handle, entry, pvrdma::CompletionStatus::GeneralError);
         return;
     }
-    startTransportDma(true, address, sizeof(transport.consumerLe),
-                      reinterpret_cast<uint8_t *>(&transport.consumerLe));
+    entry.leaseHeld = true;
+    entry.loaded = true;
+    entry.initialPsn = rq.nextPsn;
+    rq.nextPsn = (rq.nextPsn + entry.segmentCount) &
+        pvrdma::rocev2::Field24Mask;
+    entry.retryRemaining = qp.attributes.retryCount;
+    entry.rnrRetryRemaining = qp.attributes.rnrRetry;
+    entry.payload = std::make_shared<std::vector<uint8_t>>(entry.wqe.length);
+    size_t offset = 0;
+    for (const auto &chunk : entry.lease.chunks) {
+        entry.pieces.push_back({offset, chunk.address, chunk.length, false});
+        offset += chunk.length;
+    }
+    panic_if(offset != entry.wqe.length,
+             "PVRDMA SQ lease covers %zu of %u bytes", offset,
+             entry.wqe.length);
+    readSendPayload(handle, entry);
 }
 
 void
-Pvrdma::finishTransport(bool release_lease)
+Pvrdma::readSendPayload(uint32_t handle, SendEntry &entry)
 {
-    if (!(transportWindowSegments > 1 && sendQpHandle &&
-          (sendRnrWait || sendRetryActive || sendSegmentsInFlight())))
-        cancelTransportTimer();
-    if (release_lease && transport.leaseHeld) {
-        if (!pvrdma::releaseMr(memoryRegions, transport.lease))
-            operationError.set(regs.error, pvrdma::CommandError);
-        transport.leaseHeld = false;
+    const uint32_t consumer = entry.consumer;
+    auto payload = entry.payload;
+    for (size_t i = 0; i < entry.pieces.size(); ++i) {
+        const auto &piece = entry.pieces[i];
+        ++entry.dmaInFlight;
+        issueDma(false, piece.address, piece.length,
+                 payload->data() + piece.offset, true,
+                 [this, handle, consumer, i, payload] {
+                     sendPayloadRead(handle, consumer, i);
+                 });
     }
-    transport.reset();
-    scheduleObservation();
-    scheduleTransport();
-    if (pvrdma::checkpointStable(controlState, dmaPending(),
-                                 observationQueued(), queueDma.active(),
-                                 completionBusy(), transportActive(),
-                                 runnableSq(), activeMr()))
-        signalDrainDone();
 }
 
 void
-Pvrdma::clearSendPipeline(bool count_discarded)
+Pvrdma::sendPayloadRead(uint32_t handle, uint32_t consumer, size_t piece)
 {
-    if (sendEvent.scheduled())
-        deschedule(sendEvent);
-    if (count_discarded) {
-        const uint64_t abandoned = sendSegmentsInFlight();
-        transportStats.txSegmentsAbandoned += abandoned;
-        transportStats.txSegmentsInFlight = 0;
+    auto &rq = requesters[handle];
+    auto &entry = *sendEntryAt(rq, consumer);
+    --entry.dmaInFlight;
+    entry.pieces[piece].done = true;
+    while (entry.nextPiece < entry.pieces.size() &&
+           entry.pieces[entry.nextPiece].done) {
+        entry.readyBytes += entry.pieces[entry.nextPiece].length;
+        ++entry.nextPiece;
     }
-    for (auto &send : sendWqes) {
-        if (send.leaseHeld) {
-            panic_if(!pvrdma::releaseMr(memoryRegions, send.lease),
-                     "PVRDMA cleanup lost an MR lease");
+    markQp(handle);
+}
+
+void
+Pvrdma::acknowledge(uint32_t handle, uint64_t count)
+{
+    auto &rq = requesters[handle];
+    auto &qp = queuePairs.entries[handle];
+    panic_if(count > pvrdma::psnDistance(qp.attributes.sendPsn, rq.txPsn),
+             "PVRDMA acknowledged unsent segments");
+    uint64_t remaining = count;
+    for (auto &entry : rq.entries) {
+        if (!remaining)
+            break;
+        const uint64_t available = entry.sentSegments - entry.ackedSegments;
+        const uint64_t accepted = std::min(remaining, available);
+        entry.ackedSegments += accepted;
+        remaining -= accepted;
+    }
+    panic_if(remaining, "PVRDMA acknowledgement outran sent WQEs");
+    qp.attributes.sendPsn = (qp.attributes.sendPsn + count) &
+        pvrdma::rocev2::Field24Mask;
+    transportStats.txSegmentsAcknowledged += count;
+    setInFlight(-int64_t(count));
+    if (rq.retrying) {
+        if (pvrdma::psnDistance(qp.attributes.sendPsn, rq.retryPsn) >=
+            pvrdma::PsnHalfRange)
+            rq.retryPsn = qp.attributes.sendPsn;
+        if (qp.attributes.sendPsn == rq.txPsn ||
+            rq.retryPsn == rq.retryEndPsn)
+            rq.retrying = false;
+    }
+}
+
+void
+Pvrdma::handleResponse(const pvrdma::rocev2::Packet &frame,
+                       pvrdma::QueuePair &qp)
+{
+    using pvrdma::rocev2::Syndrome;
+    const uint32_t handle = qp.qpHandle;
+    auto &rq = requesters[handle];
+    if (!rq.open)
+        return;
+    const uint64_t in_flight = pvrdma::psnDistance(qp.attributes.sendPsn,
+                                                   rq.txPsn);
+    if (!in_flight)
+        return;
+    const uint32_t distance = pvrdma::psnDistance(qp.attributes.sendPsn,
+                                                  frame.psn);
+    if (distance >= pvrdma::PsnHalfRange)
+        return;
+    markQp(handle);
+
+    // Continuations already on the wire can NAK after their first segment
+    // selected RNR backoff; ignore those for the same WQE.
+    if (rq.rnrWait && (frame.syndrome == Syndrome::Rnr ||
+                       frame.syndrome == Syndrome::SequenceNak ||
+                       frame.syndrome == Syndrome::InvalidRequestNak)) {
+        uint16_t segment = 0;
+        const auto *retry = findSendEntry(rq, rq.retryPsn, segment);
+        if (retry && retry == findSendEntry(rq, frame.psn, segment))
+            return;
+    }
+
+    if (frame.syndrome == Syndrome::Ack) {
+        if (distance >= in_flight)
+            return;
+        rq.rnrWait = false;
+        acknowledge(handle, distance + 1);
+        armRequesterTimer(handle);
+        return;
+    }
+    if (frame.syndrome == Syndrome::SequenceNak) {
+        transportStats.txSequenceNaksReceived++;
+        rq.rnrWait = false;
+        if (distance > in_flight) {
+            uint16_t segment = 0;
+            auto *entry = findSendEntry(rq, qp.attributes.sendPsn, segment);
+            panic_if(!entry, "PVRDMA live SEND PSN has no WQE");
+            failRequester(handle, *entry,
+                          pvrdma::CompletionStatus::GeneralError);
+            return;
+        }
+        if (distance)
+            acknowledge(handle, distance);
+        if (distance < in_flight)
+            beginRetry(handle, false, 0);
+        else
+            armRequesterTimer(handle);
+        return;
+    }
+    if (distance >= in_flight)
+        return;
+    if (distance)
+        acknowledge(handle, distance);
+    if (frame.syndrome == Syndrome::Rnr) {
+        transportStats.txRnrNaksReceived++;
+        beginRetry(handle, true, frame.rnrTimer);
+        return;
+    }
+    rq.rnrWait = false;
+    uint16_t segment = 0;
+    auto *entry = findSendEntry(rq, qp.attributes.sendPsn, segment);
+    panic_if(!entry, "PVRDMA NAKed SEND PSN has no WQE");
+    failRequester(handle, *entry, nakStatus(frame.syndrome));
+}
+
+void
+Pvrdma::beginRetry(uint32_t handle, bool rnr, uint8_t timer)
+{
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    uint16_t segment = 0;
+    auto *entry = findSendEntry(rq, qp.attributes.sendPsn, segment);
+    panic_if(!entry, "PVRDMA retry PSN has no WQE");
+    uint8_t &remaining = rnr ? entry->rnrRetryRemaining :
+                               entry->retryRemaining;
+    if (!pvrdma::useRetry(remaining)) {
+        failRequester(handle, *entry, rnr ?
+            pvrdma::CompletionStatus::RnrRetryExceededError :
+            pvrdma::CompletionStatus::RetryExceededError);
+        return;
+    }
+    if (rq.timer->scheduled())
+        deschedule(*rq.timer);
+    rq.retryPsn = qp.attributes.sendPsn;
+    rq.retryEndPsn = rq.txPsn;
+    rq.retrying = !rnr;
+    rq.rnrWait = rnr;
+    if (rnr) {
+        rq.timerRnr = true;
+        schedule(*rq.timer, saturatingDeadline(curTick(), rnrDelay(timer)));
+    }
+}
+
+void
+Pvrdma::armRequesterTimer(uint32_t handle)
+{
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    if (rq.timer->scheduled())
+        deschedule(*rq.timer);
+    if (rq.rnrWait || rq.retrying || qp.attributes.sendPsn == rq.txPsn)
+        return;
+    const Tick delay = ackDelay(qp.attributes.timeout);
+    if (!delay)
+        return;
+    rq.timerRnr = false;
+    schedule(*rq.timer, saturatingDeadline(curTick(), delay));
+}
+
+void
+Pvrdma::requesterTimer(uint32_t handle)
+{
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    markQp(handle);
+    if (rq.timerRnr) {
+        if (rq.rnrWait) {
+            rq.rnrWait = false;
+            rq.retrying = rq.retryPsn != rq.retryEndPsn;
+        }
+        return;
+    }
+    if (qp.attributes.sendPsn == rq.txPsn)
+        return;
+    transportStats.txAckTimeouts++;
+    uint16_t segment = 0;
+    auto *entry = findSendEntry(rq, qp.attributes.sendPsn, segment);
+    panic_if(!entry, "PVRDMA timed-out SEND PSN has no WQE");
+    if (!pvrdma::useRetry(entry->retryRemaining)) {
+        failRequester(handle, *entry,
+                      pvrdma::CompletionStatus::RetryExceededError);
+        return;
+    }
+    rq.retryPsn = qp.attributes.sendPsn;
+    rq.retryEndPsn = rq.txPsn;
+    rq.retrying = true;
+}
+
+void
+Pvrdma::failRequester(uint32_t handle, SendEntry &failed,
+                      pvrdma::CompletionStatus status)
+{
+    auto &rq = requesters[handle];
+    const auto &qp = queuePairs.entries[handle];
+    rq.failed = true;
+    bool after = false;
+    for (auto &entry : rq.entries) {
+        if (&entry == &failed) {
+            after = true;
+            entry.failed = true;
+            entry.discard = false;
+            entry.status = status;
+            continue;
+        }
+        if (after) {
+            entry.failed = false;
+            entry.discard = true;
         }
     }
-    sendWqes.clear();
-    sqFetchHead = {};
-    sendQpHandle = 0;
-    sendNextPsn = sendRetryPsn = sendRetryEndPsn = 0;
-    sendRetryActive = sendRnrWait = sendPipelineFailed = false;
-    sendAbortLoading = false;
-    sendPacket.reset();
+    panic_if(!after, "PVRDMA failed WQE is not in its requester");
+    // Stop transmission at the failed WQE; the accepted prefix keeps its
+    // own acknowledgements and retries.
+    if (failed.loaded) {
+        const uint32_t stop = (failed.initialPsn + failed.ackedSegments) &
+            pvrdma::rocev2::Field24Mask;
+        const uint64_t before = pvrdma::psnDistance(qp.attributes.sendPsn,
+                                                    rq.txPsn);
+        if (pvrdma::psnDistance(qp.attributes.sendPsn, stop) < before) {
+            rq.txPsn = stop;
+            const uint64_t abandoned = before -
+                pvrdma::psnDistance(qp.attributes.sendPsn, rq.txPsn);
+            transportStats.txSegmentsAbandoned += abandoned;
+            setInFlight(-int64_t(abandoned));
+        }
+    }
+    for (auto &entry : rq.entries)
+        if (entry.failed || entry.discard)
+            entry.sentSegments = entry.ackedSegments;
+    if (rq.retrying &&
+        pvrdma::psnDistance(qp.attributes.sendPsn, rq.retryEndPsn) >
+            pvrdma::psnDistance(qp.attributes.sendPsn, rq.txPsn))
+        rq.retryEndPsn = rq.txPsn;
+    if (rq.retrying && rq.retryPsn == rq.retryEndPsn)
+        rq.retrying = false;
+    if (qp.attributes.sendPsn == rq.txPsn) {
+        rq.rnrWait = false;
+        if (rq.timer->scheduled())
+            deschedule(*rq.timer);
+    }
+    markQp(handle);
 }
+
+void
+Pvrdma::retireSends(uint32_t handle)
+{
+    auto &rq = requesters[handle];
+    auto &qp = queuePairs.entries[handle];
+    // Discarded suffix entries leave once their DMAs drain.
+    while (!rq.entries.empty() && rq.entries.back().discard &&
+           !rq.entries.back().dmaInFlight) {
+        auto &entry = rq.entries.back();
+        if (entry.leaseHeld) {
+            panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                     "PVRDMA discarded WQE lost its MR lease");
+        }
+        rq.entries.pop_back();
+    }
+    for (auto &entry : rq.entries) {
+        if (entry.completing || entry.completed)
+            continue;
+        if (entry.discard)
+            break;
+        if (entry.failed) {
+            if (entry.dmaInFlight)
+                break;
+        } else if (!entry.loaded || entry.dmaInFlight ||
+                   entry.ackedSegments < entry.segmentCount) {
+            break;
+        }
+        if (!entry.failed && !entry.wqe.signaled) {
+            entry.completed = true;
+            continue;
+        }
+        entry.completing = true;
+        pvrdma::CompletionRecord record;
+        record.cqHandle = rq.cqHandle;
+        record.qpHandle = handle;
+        record.cqGeneration = rq.cqGeneration;
+        record.qpGeneration = qp.generation;
+        record.workRequestId = entry.wqe.workRequestId;
+        record.opcode = pvrdma::CompletionOpcode::Send;
+        record.status = entry.status;
+        const uint32_t consumer = entry.consumer;
+        submitCompletion(record, [this, handle, consumer] {
+            auto &done = *sendEntryAt(requesters[handle], consumer);
+            done.completing = false;
+            done.completed = true;
+            markQp(handle);
+        });
+        if (entry.failed)
+            break;
+    }
+    while (!rq.entries.empty() && rq.entries.front().completed) {
+        auto &entry = rq.entries.front();
+        if (entry.leaseHeld) {
+            panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                     "PVRDMA retired WQE lost its MR lease");
+        }
+        rq.consumer.target = entry.nextConsumer;
+        rq.consumer.pending = true;
+        const bool terminal = entry.failed;
+        rq.entries.pop_front();
+        if (terminal) {
+            qp.state = pvrdma::QpState::Error;
+            qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
+        }
+    }
+    if (rq.entries.empty() && !rq.fetchActive &&
+        (rq.failed || rq.fetchHead == qp.sqProducerTail ||
+         qp.state != pvrdma::QpState::ReadyToSend)) {
+        panic_if(qp.attributes.sendPsn != rq.txPsn,
+                 "PVRDMA requester %u closed with segments in flight",
+                 handle);
+        if (rq.timer->scheduled())
+            deschedule(*rq.timer);
+        rq.open = false;
+        rq.failed = false;
+        rq.retrying = rq.rnrWait = false;
+    }
+}
+
+void
+Pvrdma::publishConsumer(uint32_t handle, pvrdma::QueueKind kind)
+{
+    auto &cp = kind == pvrdma::QueueKind::Sq ? requesters[handle].consumer :
+                                               responders[handle].consumer;
+    if (cp.busy || !cp.pending)
+        return;
+    const auto &qp = queuePairs.entries[handle];
+    uint64_t address = 0;
+    panic_if(!pvrdma::queueConsumerAddress(qp, kind, address),
+             "PVRDMA QP %u lost its ring state with a consumer pending",
+             handle);
+    cp.busy = true;
+    cp.pending = false;
+    cp.inFlight = cp.target;
+    cp.valueLe = htole(cp.inFlight);
+    issueDma(true, address, sizeof(cp.valueLe),
+             reinterpret_cast<uint8_t *>(&cp.valueLe), false,
+             [this, handle, kind] {
+                 auto &cp = kind == pvrdma::QueueKind::Sq ?
+                     requesters[handle].consumer :
+                     responders[handle].consumer;
+                 auto &qp = queuePairs.entries[handle];
+                 cp.busy = false;
+                 sampleQueueOccupancy();
+                 const bool sq = kind == pvrdma::QueueKind::Sq;
+                 uint32_t &head = sq ? qp.sqConsumerHead :
+                                       qp.rqConsumerHead;
+                 const int32_t delta = pvrdma::ringForwardDistance(
+                     cp.inFlight, head, sq ? qp.capabilities.maxSendWr :
+                                             qp.capabilities.maxRecvWr);
+                 panic_if(delta <= 0,
+                          "PVRDMA consumer publication did not advance");
+                 head = cp.inFlight;
+                 if (sq)
+                     queueStats.sqConsumed += delta;
+                 else
+                     queueStats.rqConsumed += delta;
+                 refreshQueueGauges();
+                 sampleCurrentQueueOccupancy();
+                 checkQueueConservation();
+                 markQp(handle);
+             });
+}
+
+// ------------------------------------------------------------ responder
+
+void
+Pvrdma::invalidateRecvCaches()
+{
+    for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+         ++handle) {
+        auto &rs = responders[handle];
+        panic_if(responderBusy(handle),
+                 "PVRDMA RQ cache invalidated while QP %u is busy", handle);
+        rs.entries.clear();
+        rs.synced = false;
+    }
+}
+
+bool
+Pvrdma::recvRetired(const Responder &rs, uint64_t seq) const
+{
+    return rs.entries.empty() || seq < rs.entries.front().seq;
+}
+
+Pvrdma::RecvEntry *
+Pvrdma::recvEntry(Responder &rs, uint64_t seq)
+{
+    panic_if(rs.entries.empty() || seq < rs.entries.front().seq ||
+                 seq - rs.entries.front().seq >= rs.entries.size(),
+             "PVRDMA RQ entry %llu is not cached", (unsigned long long)seq);
+    return &rs.entries[seq - rs.entries.front().seq];
+}
+
+void
+Pvrdma::openResponder(uint32_t handle, const pvrdma::QueuePair &qp)
+{
+    auto &rs = responders[handle];
+    if (rs.synced)
+        return;
+    panic_if(responderBusy(handle) || !rs.entries.empty(),
+             "PVRDMA responder %u resynced while busy", handle);
+    rs.synced = true;
+    rs.fetchHead = rs.assignHead = qp.rqConsumerHead;
+    rs.inMessage = rs.nakSent = rs.failed = false;
+}
+
+void
+Pvrdma::fetchRecvWqes(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    const auto &qp = queuePairs.entries[handle];
+    if (!rs.synced || rs.failed)
+        return;
+    const uint32_t depth = qp.capabilities.maxRecvWr;
+    uint32_t ahead = pvrdma::ringForwardDistance(rs.fetchHead, rs.assignHead,
+                                                 depth);
+    while (rs.fetchHead != qp.rqProducerTail && ahead < rqPrefetch) {
+        RecvEntry entry;
+        entry.seq = rs.nextSeq++;
+        entry.consumer = rs.fetchHead;
+        entry.nextConsumer = pvrdma::ringAdvance(rs.fetchHead, depth);
+        uint64_t address = 0;
+        panic_if(!pvrdma::wqeAddress(qp, pvrdma::QueueKind::Rq,
+                                     entry.consumer, address),
+                 "PVRDMA validated QP %u has no RQ WQE address", handle);
+        rs.fetchHead = entry.nextConsumer;
+        rs.entries.push_back(std::move(entry));
+        ++rs.fetchesInFlight;
+        ++ahead;
+        auto &fetching = rs.entries.back();
+        const uint64_t seq = fetching.seq;
+        issueDma(false, address, fetching.slot.size(), fetching.slot.data(),
+                 false, [this, handle, seq] { recvWqeFetched(handle, seq); });
+    }
+}
+
+void
+Pvrdma::recvWqeFetched(uint32_t handle, uint64_t seq)
+{
+    auto &rs = responders[handle];
+    auto *entry = recvEntry(rs, seq);
+    --rs.fetchesInFlight;
+    entry->fetched = true;
+    entry->decoded = pvrdma::decodeRqWqe(queuePairs.entries[handle],
+                                         entry->slot, entry->wqe);
+    markQp(handle);
+}
+
+void
+Pvrdma::receiveData(const pvrdma::rocev2::Packet &frame, EthPacketPtr packet,
+                    pvrdma::QueuePair &qp)
+{
+    using namespace pvrdma::rocev2;
+    const uint32_t handle = qp.qpHandle;
+    auto &rs = responders[handle];
+    transportStats.rxDataFramesReceived++;
+    transportStats.rxDataEncodedBytesReceived += packet->simLength;
+    transportStats.rxDataPayloadBytesReceived += frame.payload.size;
+    if (rs.failed)
+        return;
+    const uint32_t expected = qp.attributes.receivePsn;
+    if (frame.psn != expected) {
+        const uint32_t distance = pvrdma::psnDistance(expected, frame.psn);
+        if (distance < pvrdma::PsnHalfRange) {
+            transportStats.rxOutOfOrderDataFrames++;
+            if (!rs.nakSent) {
+                rs.nakSent = true;
+                transportStats.rxSequenceNaksSent++;
+                queueControl(handle, Syndrome::SequenceNak, expected);
+            }
+        } else {
+            transportStats.rxDuplicateDataFrames++;
+            // Re-ACK what is committed. With nothing buffered (e.g. after a
+            // restore) every accepted PSN is committed.
+            if (rs.hasAckable)
+                queueControl(handle, Syndrome::Ack, rs.ackablePsn);
+            else if (rs.segments.empty())
+                queueControl(handle, Syndrome::Ack,
+                             (expected - 1) & pvrdma::rocev2::Field24Mask);
+        }
+        return;
+    }
+    const bool starting = pvrdma::startingOpcode(frame.opcode);
+    const bool full = frame.opcode == Opcode::SendFirst ||
+        frame.opcode == Opcode::SendMiddle;
+    if (starting == rs.inMessage ||
+        (full && frame.payload.size != pvrdma::FixedMtu)) {
+        RecvEntry *current = nullptr;
+        if (rs.inMessage) {
+            for (auto &entry : rs.entries)
+                if (entry.assigned && !entry.lastArrived)
+                    current = &entry;
+        }
+        failResponder(handle, current,
+                      pvrdma::CompletionStatus::LocalQpOperationError,
+                      Syndrome::InvalidRequestNak, true, expected);
+        return;
+    }
+    if (rxBufferedSegments >= rxBufferSegments) {
+        // No PFC: an exhausted receive buffer drops; go-back-N recovers.
+        transportStats.rxSegmentsOverflowed++;
+        return;
+    }
+    openResponder(handle, qp);
+    RecvEntry *entry = nullptr;
+    if (starting) {
+        if (rs.assignHead == qp.rqProducerTail) {
+            transportStats.rxRnrNaksSent++;
+            queueControl(handle, Syndrome::Rnr, expected);
+            return;
+        }
+        fetchRecvWqes(handle);
+        for (auto &candidate : rs.entries) {
+            if (candidate.consumer == rs.assignHead && !candidate.assigned) {
+                entry = &candidate;
+                break;
+            }
+        }
+        panic_if(!entry, "PVRDMA posted RQ WQE %u was not fetched",
+                 rs.assignHead);
+        entry->assigned = true;
+        rs.assignHead = entry->nextConsumer;
+        rs.inMessage = true;
+    } else {
+        for (auto &candidate : rs.entries)
+            if (candidate.assigned && !candidate.lastArrived)
+                entry = &candidate;
+        panic_if(!entry, "PVRDMA continuation without a message");
+    }
+    RecvSegment segment;
+    segment.packet = std::move(packet);
+    segment.data = frame.payload.data;
+    segment.length = frame.payload.size;
+    segment.offset = entry->length;
+    segment.psn = frame.psn;
+    segment.seq = entry->seq;
+    segment.last = pvrdma::finalOpcode(frame.opcode);
+    segment.ackRequest = frame.ackRequest;
+    entry->length += segment.length;
+    ++entry->pendingSegments;
+    if (segment.last) {
+        entry->lastArrived = true;
+        entry->finalPsn = frame.psn;
+        entry->finalOpcode = frame.opcode;
+        entry->finalLength = frame.payload.size;
+        rs.inMessage = false;
+    }
+    armResponderIdle(handle);
+    qp.attributes.receivePsn = pvrdma::advancePsn(expected);
+    rs.nakSent = false;
+    rs.segments.push_back(std::move(segment));
+    ++rxBufferedSegments;
+    transportStats.rxSegmentsEnqueued++;
+    transportStats.rxQueuedSegments = rxBufferedSegments;
+    if (rxBufferedSegments > transportStats.rxMaxQueuedSegments.value())
+        transportStats.rxMaxQueuedSegments = rxBufferedSegments;
+    placeSegments(handle);
+}
+
+void
+Pvrdma::placeSegments(uint32_t handle)
+{
+    using pvrdma::rocev2::Syndrome;
+    auto &rs = responders[handle];
+    auto &qp = queuePairs.entries[handle];
+    for (auto &segment : rs.segments) {
+        if (rs.failed)
+            return;
+        if (segment.issued)
+            continue;
+        auto *entry = recvEntry(rs, segment.seq);
+        if (!entry->fetched)
+            return;
+        if (!entry->leaseHeld) {
+            if (!entry->decoded) {
+                failResponder(handle, entry,
+                              pvrdma::CompletionStatus::LocalQpOperationError,
+                              Syndrome::InvalidRequestNak, true, segment.psn);
+                return;
+            }
+            if (!pvrdma::acquireLocalMr(memoryRegions, qp,
+                                        pvrdma::QueueKind::Rq,
+                                        entry->wqe.lkey, entry->wqe.address,
+                                        entry->wqe.length, entry->lease)) {
+                failResponder(handle, entry,
+                              pvrdma::CompletionStatus::LocalProtectionError,
+                              Syndrome::RemoteAccessNak, true, segment.psn);
+                return;
+            }
+            entry->leaseHeld = true;
+        }
+        if (segment.offset + segment.length > entry->wqe.length) {
+            failResponder(handle, entry,
+                          pvrdma::CompletionStatus::LocalLengthError,
+                          Syndrome::InvalidRequestNak, true, segment.psn);
+            return;
+        }
+        segment.issued = true;
+        if (!segment.length) {
+            segment.placed = true;
+            --entry->pendingSegments;
+            transportStats.rxNewDataSegmentsCommitted++;
+            markQp(handle);
+            continue;
+        }
+        size_t chunk = 0, chunk_offset = 0;
+        panic_if(!pvrdma::leaseRange(entry->lease, segment.offset,
+                                     segment.length, chunk, chunk_offset),
+                 "PVRDMA RQ lease does not cover segment");
+        size_t done = 0;
+        const uint32_t psn = segment.psn;
+        while (done < segment.length) {
+            const auto &target = entry->lease.chunks[chunk];
+            const size_t size = std::min<size_t>(
+                segment.length - done, target.length - chunk_offset);
+            ++segment.dmaPending;
+            issueDma(true, target.address + chunk_offset, size,
+                     const_cast<uint8_t *>(segment.data) + done, true,
+                     [this, handle, psn] { segmentPlaced(handle, psn); });
+            done += size;
+            ++chunk;
+            chunk_offset = 0;
+        }
+    }
+}
+
+void
+Pvrdma::segmentPlaced(uint32_t handle, uint32_t psn)
+{
+    auto &rs = responders[handle];
+    panic_if(rs.segments.empty(), "PVRDMA placed an unknown segment");
+    const uint32_t index = pvrdma::psnDistance(rs.segments.front().psn, psn);
+    panic_if(index >= rs.segments.size() || rs.segments[index].psn != psn,
+             "PVRDMA placed segment %#x is not buffered", psn);
+    auto &segment = rs.segments[index];
+    panic_if(!segment.dmaPending, "PVRDMA segment DMA underflow");
+    if (--segment.dmaPending)
+        return;
+    segment.placed = true;
+    segment.packet.reset();
+    segment.data = nullptr;
+    --recvEntry(rs, segment.seq)->pendingSegments;
+    transportStats.rxNewDataSegmentsCommitted++;
+    transportStats.rxNewDataPayloadBytesCommitted += segment.length;
+    transportStats.rxQpPayloadBytes[handle] += segment.length;
+    markQp(handle);
+}
+
+void
+Pvrdma::retireReceives(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    auto &qp = queuePairs.entries[handle];
+    for (auto &entry : rs.entries) {
+        if (!entry.assigned)
+            break;
+        if (entry.completing || entry.retired)
+            continue;
+        if (entry.failed) {
+            const bool draining = std::any_of(
+                rs.segments.begin(), rs.segments.end(),
+                [](const auto &segment) { return segment.dmaPending; });
+            if (draining || rs.fetchesInFlight)
+                break;
+        } else if (!entry.lastArrived || entry.pendingSegments) {
+            break;
+        }
+        entry.completing = true;
+        pvrdma::CompletionRecord record;
+        record.cqHandle = qp.recvCqHandle;
+        record.qpHandle = handle;
+        record.cqGeneration =
+            completionQueues.entries[qp.recvCqHandle].generation;
+        record.qpGeneration = qp.generation;
+        record.workRequestId = entry.wqe.workRequestId;
+        record.opcode = pvrdma::CompletionOpcode::Receive;
+        record.status = entry.status;
+        record.byteLength = entry.length;
+        record.sourceQp = qp.attributes.destinationQpNumber;
+        const uint64_t seq = entry.seq;
+        submitCompletion(record, [this, handle, seq] {
+            auto *done = recvEntry(responders[handle], seq);
+            done->completing = false;
+            done->retired = true;
+            markQp(handle);
+        });
+        if (entry.failed)
+            break;
+    }
+    while (!rs.entries.empty() && rs.entries.front().retired) {
+        auto &entry = rs.entries.front();
+        if (entry.leaseHeld) {
+            panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                     "PVRDMA retired RQ WQE lost its MR lease");
+        }
+        rs.consumer.target = entry.nextConsumer;
+        rs.consumer.pending = true;
+        const bool terminal = entry.failed;
+        const auto final_psn = entry.finalPsn;
+        const auto final_opcode = entry.finalOpcode;
+        const auto final_length = entry.finalLength;
+        rs.entries.pop_front();
+        if (terminal) {
+            qp.state = pvrdma::QpState::Error;
+            qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
+            qp.finalReplay = {};
+            closeResponder(handle);
+            return;
+        }
+        qp.responderMsn = pvrdma::advancePsn(qp.responderMsn);
+        // The last committed SEND, kept in QP (and checkpoint) state.
+        Route route;
+        panic_if(!currentRoute(qp, route),
+                 "PVRDMA QP %u lost its route with a receive retiring",
+                 handle);
+        qp.finalReplay = {true, qp.generation, route.localMac,
+                          route.remoteMac, route.localGid, route.remoteGid,
+                          route.localQpn, route.remoteQpn, final_psn,
+                          final_opcode, final_length, qp.responderMsn};
+    }
+}
+
+void
+Pvrdma::advanceAcks(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    bool popped = false;
+    bool force = false;
+    while (!rs.segments.empty()) {
+        const auto &segment = rs.segments.front();
+        if (!segment.placed || (segment.last &&
+                                !recvRetired(rs, segment.seq)))
+            break;
+        rs.ackablePsn = segment.psn;
+        rs.hasAckable = true;
+        force |= segment.last || segment.ackRequest;
+        popped = true;
+        ++rs.sinceAck;
+        rs.segments.pop_front();
+        --rxBufferedSegments;
+        transportStats.rxSegmentsDequeued++;
+    }
+    transportStats.rxQueuedSegments = rxBufferedSegments;
+    if (popped && (force || rs.sinceAck >= ackCoalesceSegments)) {
+        rs.sinceAck = 0;
+        transportStats.rxAcksSent++;
+        queueControl(handle, pvrdma::rocev2::Syndrome::Ack, rs.ackablePsn);
+    }
+}
+
+void
+Pvrdma::queueControl(uint32_t handle, pvrdma::rocev2::Syndrome syndrome,
+                     uint32_t psn)
+{
+    auto &control = responders[handle].control;
+    // A cumulative ACK never hides a pending NAK/RNR.
+    if (control.pending && control.syndrome != pvrdma::rocev2::Syndrome::Ack &&
+        syndrome == pvrdma::rocev2::Syndrome::Ack)
+        return;
+    control.syndrome = syndrome;
+    control.psn = psn;
+    if (!control.pending) {
+        control.pending = true;
+        controlQueue.push_back(handle);
+    }
+    kickDatapath();
+}
+
+void
+Pvrdma::failResponder(uint32_t handle, RecvEntry *entry,
+                      pvrdma::CompletionStatus status,
+                      pvrdma::rocev2::Syndrome syndrome, bool nak,
+                      uint32_t psn)
+{
+    auto &rs = responders[handle];
+    // The NAK names the failing segment; it and everything after it were
+    // never accepted.
+    if (nak)
+        queueControl(handle, syndrome, psn);
+    if (!entry)
+        return;
+    queuePairs.entries[handle].attributes.receivePsn = psn;
+    queuePairs.entries[handle].finalReplay = {};
+    // The error CQE counts bytes through the failing segment; later
+    // segments of the message were never accepted.
+    for (const auto &segment : rs.segments) {
+        if (segment.psn == psn && segment.seq == entry->seq)
+            entry->length = segment.offset + segment.length;
+    }
+    rs.failed = true;
+    rs.inMessage = false;
+    armResponderIdle(handle);
+    entry->failed = true;
+    entry->status = status;
+    entry->lastArrived = true;
+    // Unissued segments never reach memory.
+    while (!rs.segments.empty() && !rs.segments.back().issued) {
+        rs.segments.pop_back();
+        --rxBufferedSegments;
+        transportStats.rxSegmentsDiscarded++;
+    }
+    // Later messages were accepted but will never be completed.
+    bool after = false;
+    for (auto &other : rs.entries) {
+        if (&other == entry) {
+            after = true;
+            continue;
+        }
+        if (after && other.assigned) {
+            other.assigned = false;
+            other.lastArrived = false;
+        }
+    }
+    markQp(handle);
+}
+
+void
+Pvrdma::armResponderIdle(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    if (rs.idleTimer->scheduled())
+        deschedule(*rs.idleTimer);
+    if (rs.inMessage)
+        schedule(*rs.idleTimer, saturatingDeadline(
+            curTick(), ackDelay(ReceiveIdleTimeoutEncoding)));
+}
+
+void
+Pvrdma::responderIdle(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    panic_if(!rs.inMessage, "PVRDMA receive-idle timer without a message");
+    RecvEntry *open = nullptr;
+    for (auto &entry : rs.entries)
+        if (entry.assigned && !entry.lastArrived)
+            open = &entry;
+    panic_if(!open, "PVRDMA open message has no RQ WQE");
+    // No NAK: the requester is gone or will retry into the error.
+    failResponder(handle, open,
+                  pvrdma::CompletionStatus::LocalQpOperationError,
+                  pvrdma::rocev2::Syndrome::RemoteOperationNak, false,
+                  queuePairs.entries[handle].attributes.receivePsn);
+}
+
+void
+Pvrdma::closeResponder(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    panic_if(std::any_of(rs.segments.begin(), rs.segments.end(),
+                         [](const auto &segment) {
+                             return segment.dmaPending;
+                         }) || rs.fetchesInFlight,
+             "PVRDMA responder %u closed with DMA in flight", handle);
+    for (auto &entry : rs.entries) {
+        if (entry.leaseHeld) {
+            panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                     "PVRDMA closed RQ WQE lost its MR lease");
+        }
+    }
+    transportStats.rxSegmentsDiscarded += rs.segments.size();
+    rxBufferedSegments -= rs.segments.size();
+    rs.segments.clear();
+    rs.entries.clear();
+    rs.synced = false;
+    rs.inMessage = rs.nakSent = rs.failed = false;
+}
+
+void
+Pvrdma::runResponder(uint32_t handle)
+{
+    auto &rs = responders[handle];
+    if (rs.synced) {
+        placeSegments(handle);
+        retireReceives(handle);
+        advanceAcks(handle);
+        fetchRecvWqes(handle);
+    }
+    publishConsumer(handle, pvrdma::QueueKind::Rq);
+}
+
+// ------------------------------------------------------------ cleanup
 
 void
 Pvrdma::clearTransport()
 {
-    if (transportEvent.scheduled())
-        deschedule(transportEvent);
-    cancelTransportTimer();
-    panic_if(transport.dmaBusy,
-             "PVRDMA cleared an active transport DMA");
-    if (transportWindowSegments > 1)
-        clearSendPipeline();
-    else
-        panic_if(transport.leaseHeld,
-                 "PVRDMA cleared active transport resources");
-    transport.reset();
-    const uint64_t discarded = receiveBacklog();
-    transportStats.rxSegmentsDiscarded += discarded;
+    if (datapathEvent.scheduled())
+        deschedule(datapathEvent);
+    panic_if(dmaOutstanding, "PVRDMA cleared the datapath with DMA in flight");
+    dmaQueue.clear();
+    for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+         ++handle) {
+        resetRequester(handle);
+        auto &rs = responders[handle];
+        for (auto &entry : rs.entries) {
+            if (entry.leaseHeld) {
+                panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
+                         "PVRDMA cleanup lost an RQ MR lease");
+            }
+        }
+        if (rs.idleTimer->scheduled())
+            deschedule(*rs.idleTimer);
+        auto idle = std::move(rs.idleTimer);
+        rs = Responder{};
+        rs.idleTimer = std::move(idle);
+        cqEngines[handle] = CqEngine{};
+    }
+    transportStats.rxSegmentsDiscarded += rxBufferedSegments;
+    rxBufferedSegments = 0;
     transportStats.rxQueuedSegments = 0;
-    pendingRxPacket.reset();
-    pendingRxPackets.clear();
+    transportStats.txSegmentsAbandoned += inFlightSegments;
+    setInFlight(-int64_t(inFlightSegments));
+    controlQueue.clear();
     pendingErrorPacket.reset();
+    workQps = workCqs = 0;
 }
 
-void
-Pvrdma::armTransportTimer(TransportTimerKind kind, Tick delay)
+// ------------------------------------------------------------ CQ writer
+
+bool
+Pvrdma::completionBusy() const
 {
-    cancelTransportTimer();
-    transportTimerKind = kind;
-    schedule(transportTimerEvent, saturatingDeadline(curTick(), delay));
-}
-
-void
-Pvrdma::cancelTransportTimer()
-{
-    if (transportTimerEvent.scheduled())
-        deschedule(transportTimerEvent);
-    transportTimerKind = TransportTimerKind::None;
-}
-
-void
-Pvrdma::transportTimerExpired()
-{
-    const auto kind = transportTimerKind;
-    transportTimerKind = TransportTimerKind::None;
-    if (transportWindowSegments > 1 && sendQpHandle) {
-        auto &qp = queuePairs.entries[sendQpHandle];
-        if (kind == TransportTimerKind::Rnr && sendRnrWait) {
-            sendRnrWait = false;
-            sendRetryActive = sendRetryPsn != sendRetryEndPsn;
-            scheduleSend();
-        } else if (kind == TransportTimerKind::Ack &&
-                   sendSegmentsInFlight()) {
-            size_t wqe_index = 0;
-            uint16_t segment_index = 0;
-            if (!findSendSegment(qp.attributes.sendPsn, wqe_index,
-                                 segment_index)) {
-                failSendPipeline(0,
-                    pvrdma::CompletionStatus::GeneralError);
-            } else if (!pvrdma::useRetry(
-                           sendWqes[wqe_index].retryRemaining)) {
-                failSendPipeline(wqe_index,
-                    pvrdma::CompletionStatus::RetryExceededError);
-            } else {
-                sendRetryPsn = qp.attributes.sendPsn;
-                sendRetryEndPsn = (qp.attributes.sendPsn +
-                    sendSegmentsInFlight()) &
-                    pvrdma::rocev2::Field24Mask;
-                sendRetryActive = true;
-                scheduleSend();
-            }
-        }
-        return;
-    }
-    if (!transport.active())
-        return;
-    if (transport.kind == pvrdma::QueueKind::Rq) {
-        if (kind == TransportTimerKind::ReceiveIdle &&
-            transport.stage == TransportState::Stage::WaitReceiveData) {
-            failReceive(pvrdma::CompletionStatus::LocalQpOperationError);
-        }
-        return;
-    }
-    if (transport.kind != pvrdma::QueueKind::Sq)
-        return;
-    if (kind == TransportTimerKind::Rnr &&
-        transport.stage == TransportState::Stage::RetryWait) {
-        transport.retryPending = true;
-        transport.stage = TransportState::Stage::TryData;
-    } else if (kind == TransportTimerKind::Ack &&
-               transport.stage == TransportState::Stage::WaitResponse) {
-        if (pvrdma::useRetry(transport.retryRemaining)) {
-            transport.retryPending = true;
-            transport.stage = TransportState::Stage::TryData;
-        } else {
-            failSend(pvrdma::CompletionStatus::RetryExceededError, true);
-        }
-    }
-    scheduleTransport();
-}
-
-void
-Pvrdma::runTransport()
-{
-    if (transportPaused || controlState != pvrdma::ControlState::Active ||
-        transportDmaBusy() || queueDma.active() || completionBusy() ||
-        dmaPending() || observationQueued() ||
-        (transport.completionBackpressured && !pendingErrorPacket))
-        return;
-    if (pendingErrorPacket) {
-        if (!interface.getPeer()) {
-            pendingErrorPacket.reset();
-            scheduleTransport();
-            if (pvrdma::checkpointStable(
-                    controlState, dmaPending(), observationQueued(),
-                    queueDma.active(), completionBusy(), transportActive(),
-                    runnableSq(), activeMr()))
-                signalDrainDone();
-        } else if (sendAccepted(pendingErrorPacket,
-                                TxFrameClass::Control)) {
-            pendingErrorPacket.reset();
-        }
-        return;
-    }
-    if (transportWindowSegments > 1 && sendQpHandle) {
-        const bool retiring = !transport.sendLoading && !sendWqes.empty() &&
-            transport.kind == pvrdma::QueueKind::Sq &&
-            transport.consumer == sendWqes.front().consumer &&
-            (transport.stage == TransportState::Stage::WaitSendCq ||
-             transport.stage == TransportState::Stage::WriteSqConsumer);
-        if (!retiring) {
-            if (!sendWqes.empty() && sendWqes.front().readyToRetire()) {
-                startSendRetirement();
-                return;
-            }
-            scheduleSend();
-            // A send event queued before retirement cannot refill an empty
-            // pipeline: runSend() returns immediately when no WQEs remain.
-            if (!transport.sendLoading && !sendPipelineFailed &&
-                sendWqes.size() < 2 &&
-                (sendWqes.empty() || txBusyClass != TxFrameClass::None ||
-                 !sendEvent.scheduled())) {
-                if (transport.kind == pvrdma::QueueKind::Sq)
-                    startSendLoad();
-                else
-                    selectSend();
-            }
-            return;
-        }
-    }
-    if (!transport.active()) {
-        if (pendingRxPacket)
-            startInbound();
-        else
-            selectSend();
-        return;
-    }
-    if (pendingRxPacket && transport.kind == pvrdma::QueueKind::Rq &&
-        transport.stage == TransportState::Stage::WaitReceiveData) {
-        const auto packet = popReceivePacket();
-        const auto decoded = pvrdma::rocev2::decode(
-            {packet->data, packet->bufLength}, packet->length);
-        if (decoded)
-            handleInboundContinuation(decoded.packet);
-        return;
-    }
-
-    switch (transport.stage) {
-      case TransportState::Stage::TryData:
-      case TransportState::Stage::TryAck:
-      case TransportState::Stage::TryRnr:
-      case TransportState::Stage::TryError:
-        tryTransportPacket();
-        return;
-      case TransportState::Stage::WaitSendCq:
-      case TransportState::Stage::WaitReceiveCq:
-        submitTransportCompletion();
-        return;
-      case TransportState::Stage::WriteSqConsumer:
-        publishConsumer(pvrdma::QueueKind::Sq);
-        return;
-      case TransportState::Stage::WriteRqConsumer:
-        publishConsumer(pvrdma::QueueKind::Rq);
-        return;
-      case TransportState::Stage::WaitResponse:
-      case TransportState::Stage::RetryWait:
-      case TransportState::Stage::WaitReceiveData:
-      case TransportState::Stage::ReadSqWqe:
-      case TransportState::Stage::ReadSqPayload:
-      case TransportState::Stage::ReadRqWqe:
-      case TransportState::Stage::WriteRqPayload:
-      case TransportState::Stage::Idle:
-        return;
-    }
-}
-
-void
-Pvrdma::transportDmaDone()
-{
-    panic_if(!transport.dmaBusy, "Unexpected PVRDMA transport DMA callback");
-    transport.dmaBusy = false;
-    using Stage = TransportState::Stage;
-    if (transportWindowSegments > 1 && sendQpHandle &&
-        transport.kind == pvrdma::QueueKind::Sq && transport.sendLoading) {
-        panic_if(sendWqes.empty(),
-                 "PVRDMA pipeline DMA completed without a WQE");
-        auto &send = sendWqes.back();
-        if (sendAbortLoading) {
-            if (send.leaseHeld) {
-                panic_if(!pvrdma::releaseMr(memoryRegions, send.lease),
-                         "PVRDMA aborted load lost its MR lease");
-            }
-            sendWqes.pop_back();
-            sendAbortLoading = false;
-            transport.reset();
-            scheduleTransport();
-            return;
-        }
-        auto &qp = queuePairs.entries[send.qpHandle];
-        if (transport.stage == Stage::ReadSqWqe) {
-            pvrdma::SendWqeHeader header{};
-            std::memcpy(&header, send.sqSlot.data(), sizeof(header));
-            send.wqe.workRequestId = letoh(header.workRequestId);
-            if (!qp.valid || qp.qpHandle != send.qpHandle ||
-                qp.generation != send.qpGeneration ||
-                qp.state != pvrdma::QpState::ReadyToSend ||
-                qp.sendCqHandle != send.cqHandle ||
-                !pvrdma::decodeSqWqe(qp, send.sqSlot, send.wqe) ||
-                !pvrdma::segmentGeometry(send.wqe.length,
-                                         send.segmentCount) ||
-                !pvrdma::acquireLocalMr(
-                    memoryRegions, qp, pvrdma::QueueKind::Sq,
-                    send.wqe.lkey, send.wqe.address, send.wqe.length,
-                    send.lease)) {
-                finishSendLoad(pvrdma::CompletionStatus::GeneralError);
-                return;
-            }
-            send.leaseHeld = true;
-            send.initialPsn = sendNextPsn;
-            sendNextPsn = (sendNextPsn + send.segmentCount) &
-                pvrdma::rocev2::Field24Mask;
-            send.payload.resize(send.wqe.length);
-            if (!send.wqe.length) {
-                finishSendLoad();
-                return;
-            }
-            if (!pvrdma::leaseRange(send.lease, 0, send.wqe.length,
-                                    send.chunkIndex, send.chunkOffset)) {
-                finishSendLoad(pvrdma::CompletionStatus::GeneralError);
-                return;
-            }
-            send.dmaPayloadOffset = 0;
-            send.dmaRemaining = send.wqe.length;
-        } else if (transport.stage == Stage::ReadSqPayload) {
-            if (!revalidateSendWqe(send)) {
-                finishSendLoad(pvrdma::CompletionStatus::GeneralError);
-                return;
-            }
-            send.dmaPayloadOffset += send.dmaChunkLength;
-            send.dmaRemaining -= send.dmaChunkLength;
-            send.chunkOffset += send.dmaChunkLength;
-            if (send.chunkOffset ==
-                send.lease.chunks[send.chunkIndex].length) {
-                ++send.chunkIndex;
-                send.chunkOffset = 0;
-            }
-            if (!send.dmaRemaining) {
-                finishSendLoad();
-                return;
-            }
-        } else {
-            panic("Invalid PVRDMA pipeline DMA stage");
-        }
-        if (!revalidateSendWqe(send) ||
-            send.chunkIndex >= send.lease.chunks.size()) {
-            finishSendLoad(pvrdma::CompletionStatus::GeneralError);
-            return;
-        }
-        const auto &chunk = send.lease.chunks[send.chunkIndex];
-        send.dmaChunkLength = std::min(
-            send.dmaRemaining, chunk.length - send.chunkOffset);
-        transport.stage = Stage::ReadSqPayload;
-        startTransportDma(false, chunk.address + send.chunkOffset,
-                          send.dmaChunkLength,
-                          send.payload.data() + send.dmaPayloadOffset,
-                          true);
-        return;
-    }
-    const auto receive_segment_done = [this] {
-        auto &qp = queuePairs.entries[transport.qpHandle];
-        qp.attributes.receivePsn = pvrdma::advancePsn(
-            qp.attributes.receivePsn);
-        transport.livePsn = qp.attributes.receivePsn;
-        transport.acceptedPsn = transport.psn;
-        transport.acceptedOpcode = transport.opcode;
-        transport.acceptedSegmentLength = transport.totalLength -
-            size_t{transport.segmentIndex} * pvrdma::FixedMtu;
-        transportStats.rxNewDataSegmentsCommitted++;
-        transportStats.rxNewDataPayloadBytesCommitted +=
-            transport.acceptedSegmentLength;
-        transport.acceptedSegmentIndex = transport.segmentIndex;
-        transport.hasAcceptedSegment = true;
-        if (pvrdma::finalOpcode(transport.opcode)) {
-            transport.stage = Stage::WaitReceiveCq;
-        } else {
-            transport.keepAfterControl = true;
-            prepareControl(pvrdma::rocev2::Syndrome::Ack,
-                           transport.acceptedPsn);
-        }
-    };
-
-    switch (transport.stage) {
-      case Stage::ReadSqWqe: {
-        if (!revalidateTransport(true)) {
-            finishTransport();
-            return;
-        }
-        pvrdma::SendWqeHeader header{};
-        std::memcpy(&header, transport.sqSlot.data(), sizeof(header));
-        transport.wqe.workRequestId = letoh(header.workRequestId);
-        auto &qp = queuePairs.entries[transport.qpHandle];
-        if (!pvrdma::decodeSqWqe(qp, transport.sqSlot, transport.wqe) ||
-            !pvrdma::segmentGeometry(transport.wqe.length,
-                                     transport.segmentCount) ||
-            !pvrdma::acquireLocalMr(
-                memoryRegions, qp, pvrdma::QueueKind::Sq,
-                transport.wqe.lkey, transport.wqe.address,
-                transport.wqe.length, transport.lease)) {
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-            break;
-        }
-        transport.leaseHeld = true;
-        transport.totalLength = transport.wqe.length;
-        transport.payload.resize(transport.totalLength);
-        if (!transport.totalLength) {
-            transport.stage = Stage::TryData;
-            break;
-        }
-        if (!beginPayloadDma(false, 0, transport.totalLength))
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-        else
-            return;
-        break;
-      }
-      case Stage::ReadSqPayload:
-        if (!revalidateTransportLease()) {
-            failSend(pvrdma::CompletionStatus::GeneralError, true);
-            break;
-        }
-        transport.dmaPayloadOffset += transport.dmaChunkLength;
-        transport.dmaRemaining -= transport.dmaChunkLength;
-        transport.chunkOffset += transport.dmaChunkLength;
-        if (transport.chunkOffset ==
-            transport.lease.chunks[transport.chunkIndex].length) {
-            ++transport.chunkIndex;
-            transport.chunkOffset = 0;
-        }
-        if (transport.dmaRemaining) {
-            startPayloadDma(false);
-            return;
-        }
-        transport.stage = Stage::TryData;
-        break;
-      case Stage::ReadRqWqe: {
-        if (!revalidateTransport(true)) {
-            prepareControl(pvrdma::rocev2::Syndrome::RemoteOperationNak,
-                           transport.livePsn);
-            break;
-        }
-        auto &qp = queuePairs.entries[transport.qpHandle];
-        if (!pvrdma::decodeRqWqe(qp, transport.rqSlot, transport.wqe)) {
-            prepareControl(pvrdma::rocev2::Syndrome::InvalidRequestNak,
-                           transport.livePsn);
-            break;
-        }
-        transport.rqWqeSelected = true;
-        if (transport.wqe.length < transport.totalLength) {
-            failReceive(pvrdma::CompletionStatus::LocalLengthError, true,
-                        pvrdma::rocev2::Syndrome::InvalidRequestNak);
-            break;
-        }
-        if (!pvrdma::acquireLocalMr(
-                memoryRegions, qp, pvrdma::QueueKind::Rq,
-                transport.wqe.lkey, transport.wqe.address,
-                transport.wqe.length, transport.lease)) {
-            failReceive(pvrdma::CompletionStatus::LocalProtectionError,
-                        true,
-                        pvrdma::rocev2::Syndrome::RemoteAccessNak);
-            break;
-        }
-        transport.leaseHeld = true;
-        if (!transport.totalLength) {
-            receive_segment_done();
-            break;
-        }
-        if (!beginPayloadDma(true, 0, transport.totalLength)) {
-            failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                        true,
-                        pvrdma::rocev2::Syndrome::RemoteOperationNak);
-            break;
-        }
-        return;
-      }
-      case Stage::WriteRqPayload:
-        if (!revalidateTransportLease()) {
-            failReceive(pvrdma::CompletionStatus::LocalQpOperationError,
-                        true,
-                        pvrdma::rocev2::Syndrome::RemoteOperationNak);
-            break;
-        }
-        transport.dmaPayloadOffset += transport.dmaChunkLength;
-        transport.dmaRemaining -= transport.dmaChunkLength;
-        transport.chunkOffset += transport.dmaChunkLength;
-        if (transport.chunkOffset ==
-            transport.lease.chunks[transport.chunkIndex].length) {
-            ++transport.chunkIndex;
-            transport.chunkOffset = 0;
-        }
-        if (transport.dmaRemaining) {
-            startPayloadDma(true);
-            return;
-        }
-        receive_segment_done();
-        break;
-      case Stage::WriteSqConsumer: {
-        panic_if(!revalidateTransport() ||
-                     (transport.leaseHeld && !revalidateTransportLease()),
-                 "PVRDMA SQ changed during consumer publication");
-        sampleQueueOccupancy();
-        auto &qp = queuePairs.entries[transport.qpHandle];
-        qp.sqConsumerHead = transport.nextConsumer;
-        transport.consumer = transport.nextConsumer;
-        queueStats.sqConsumed++;
-        if (transport.terminalQpError) {
-            qp.state = pvrdma::QpState::Error;
-            qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
-        }
-        refreshQueueGauges();
-        sampleCurrentQueueOccupancy();
-        checkQueueConservation();
-        const bool pipeline = transportWindowSegments > 1 &&
-            sendQpHandle == transport.qpHandle && !sendWqes.empty() &&
-            sendWqes.front().nextConsumer == transport.consumer;
-        const bool terminal = transport.terminalQpError;
-        finishTransport();
-        if (pipeline) {
-            sendWqes.pop_front();
-            if (terminal) {
-                sendPipelineFailed = false;
-                sendQpHandle = 0;
-            } else if (sendWqes.empty() &&
-                       sqFetchHead[qp.qpHandle] == qp.sqProducerTail) {
-                sendQpHandle = 0;
-                sendNextPsn = qp.attributes.sendPsn;
-            }
-            scheduleSend();
-            scheduleTransport();
-        }
-        return;
-      }
-      case Stage::WriteRqConsumer: {
-        panic_if(!revalidateTransport() ||
-                     (!transport.terminalQpError &&
-                      !revalidateTransportLease()),
-                 "PVRDMA RQ changed during consumer publication");
-        sampleQueueOccupancy();
-        auto &qp = queuePairs.entries[transport.qpHandle];
-        qp.rqConsumerHead = transport.nextConsumer;
-        transport.consumer = transport.nextConsumer;
-        queueStats.rqConsumed++;
-        if (transport.terminalQpError) {
-            qp.state = pvrdma::QpState::Error;
-            qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
-            qp.finalReplay = {};
-            refreshQueueGauges();
-            sampleCurrentQueueOccupancy();
-            checkQueueConservation();
-            finishTransport();
-            return;
-        }
-        qp.responderMsn = pvrdma::advancePsn(qp.responderMsn);
-        transport.responseMsn = qp.responderMsn;
-        qp.finalReplay = {true, qp.generation, transport.localMac,
-                          transport.remoteMac, transport.localGid,
-                          transport.remoteGid, transport.localQpn,
-                          transport.remoteQpn, transport.acceptedPsn,
-                          transport.acceptedOpcode,
-                          transport.acceptedSegmentLength,
-                          qp.responderMsn};
-        refreshQueueGauges();
-        sampleCurrentQueueOccupancy();
-        checkQueueConservation();
-        transport.keepAfterControl = false;
-        prepareControl(pvrdma::rocev2::Syndrome::Ack,
-                       transport.acceptedPsn);
-        transport.responseMsn = qp.responderMsn;
-        break;
-      }
-      default:
-        panic("Invalid PVRDMA transport DMA stage");
-    }
-    scheduleTransport();
-}
-
-pvrdma::CompletionSubmitResult
-Pvrdma::submitCompletion(
-    const pvrdma::CompletionRecord &record,
-    std::function<void(pvrdma::CompletionSubmitResult)> done)
-{
-    if (completionBusy() || observationQueued() || queueDma.active() ||
-        dmaPending())
-        return pvrdma::CompletionSubmitResult::Busy;
-    if (controlState != pvrdma::ControlState::Active ||
-        !pvrdma::validCompletionRecord(record)) {
-        queueStats.cqPublicationRejected++;
-        return pvrdma::CompletionSubmitResult::Rejected;
-    }
-
-    completionDma.reset();
-    completionDma.record = record;
-    completionDma.done = std::move(done);
-    completionDma.stage = CompletionDmaState::Stage::Queued;
-    if (!revalidateCompletion()) {
-        completionDma.reset();
-        queueStats.cqPublicationRejected++;
-        return pvrdma::CompletionSubmitResult::Rejected;
-    }
-    schedule(completionDmaEvent, nextCycle());
-    return pvrdma::CompletionSubmitResult::Queued;
+    return std::any_of(cqEngines.begin(), cqEngines.end(),
+                       [](const auto &engine) {
+                           return engine.stage != CqEngine::Stage::Idle ||
+                               !engine.pending.empty();
+                       });
 }
 
 bool
-Pvrdma::revalidateCompletion() const
+Pvrdma::validCompletion(const pvrdma::CompletionRecord &record) const
 {
-    const auto &record = completionDma.record;
     if (controlState != pvrdma::ControlState::Active ||
         !pvrdma::validCompletionRecord(record))
         return false;
@@ -3241,150 +2713,140 @@ Pvrdma::revalidateCompletion() const
         qp.generation != record.qpGeneration || cq.pages.empty())
         return false;
     if (record.opcode == pvrdma::CompletionOpcode::Send)
-        return qp.sendCqHandle == record.cqHandle &&
-            qp.state == pvrdma::QpState::ReadyToSend;
-    return qp.recvCqHandle == record.cqHandle &&
-        (qp.state == pvrdma::QpState::ReadyToReceive ||
-         qp.state == pvrdma::QpState::ReadyToSend);
+        return qp.sendCqHandle == record.cqHandle;
+    return qp.recvCqHandle == record.cqHandle;
 }
 
 void
-Pvrdma::startCompletion()
+Pvrdma::submitCompletion(const pvrdma::CompletionRecord &record,
+                         std::function<void()> done)
 {
-    if (!completionDma.queued())
+    panic_if(!validCompletion(record),
+             "PVRDMA completion for a CQ/QP that changed while busy");
+    cqEngines[record.cqHandle].pending.push_back({record, std::move(done)});
+    markCq(record.cqHandle);
+}
+
+void
+Pvrdma::runCq(uint32_t handle)
+{
+    auto &engine = cqEngines[handle];
+    if (engine.stage != CqEngine::Stage::Idle || engine.pending.empty())
         return;
-    if (!revalidateCompletion()) {
-        rejectCompletion(false);
+    const auto &cq = completionQueues.entries[handle];
+    engine.stage = CqEngine::Stage::ReadRing;
+    engine.ring = {};
+    issueDma(false, cq.pages[0] + offsetof(pvrdma::RingState, rx),
+             sizeof(engine.ring), reinterpret_cast<uint8_t *>(&engine.ring),
+             false, [this, handle] { cqRingRead(handle); });
+}
+
+void
+Pvrdma::cqRingRead(uint32_t handle)
+{
+    auto &engine = cqEngines[handle];
+    auto &cq = completionQueues.entries[handle];
+    uint32_t consumer = cq.consumerHead;
+    uint32_t reclaimed = 0;
+    if (!pvrdma::observeConsumer(engine.ring, cq.cqe, cq.producerTail,
+                                 consumer, reclaimed)) {
+        queueStats.ringObservationsRejected++;
+        engine.stage = CqEngine::Stage::Full;
         return;
     }
-    const auto &cq = completionQueues.entries[completionDma.record.cqHandle];
-    completionDma.stage = CompletionDmaState::Stage::ReadCqRing;
-    completionDma.ring = {};
-    descRead(pciToDma(cq.pages[0] + offsetof(pvrdma::RingState, rx)),
-            sizeof(completionDma.ring),
-            sys->isAtomicMode() ? nullptr : &completionDmaEvent,
-            reinterpret_cast<uint8_t *>(&completionDma.ring));
-    if (sys->isAtomicMode())
-        completionDmaDone();
-}
-
-void
-Pvrdma::rejectCompletion(bool backpressure)
-{
-    if (backpressure)
-        queueStats.cqPublicationBackpressured++;
-    else
-        queueStats.cqPublicationRejected++;
-    auto done = std::move(completionDma.done);
-    completionDma.reset();
-    scheduleObservation();
-    checkQueueConservation();
-    if (done)
-        done(backpressure ? pvrdma::CompletionSubmitResult::Backpressured :
-                            pvrdma::CompletionSubmitResult::Rejected);
-    scheduleTransport();
-    if (pvrdma::checkpointStable(controlState, dmaPending(),
-                                 observationQueued(), queueDma.active(),
-                                 completionBusy(), transportActive(),
-                                 runnableSq(), activeMr()))
-        signalDrainDone();
-}
-
-void
-Pvrdma::finishCompletion()
-{
-    auto done = std::move(completionDma.done);
-    completionDma.reset();
-    scheduleObservation();
-    checkQueueConservation();
-    if (done)
-        done(pvrdma::CompletionSubmitResult::Published);
-    scheduleTransport();
-    if (pvrdma::checkpointStable(controlState, dmaPending(),
-                                 observationQueued(), queueDma.active(),
-                                 completionBusy(), transportActive(),
-                                 runnableSq(), activeMr()))
-        signalDrainDone();
-}
-
-void
-Pvrdma::completionDmaDone()
-{
-    using Stage = CompletionDmaState::Stage;
-    if (!revalidateCompletion()) {
-        rejectCompletion(false);
-        return;
-    }
-
-    auto &cq = completionQueues.entries[completionDma.record.cqHandle];
-    switch (completionDma.stage) {
-      case Stage::ReadCqRing: {
-        uint32_t consumer = cq.consumerHead;
-        uint32_t reclaimed = 0;
-        if (!pvrdma::observeConsumer(completionDma.ring, cq.cqe,
-                                     cq.producerTail, consumer,
-                                     reclaimed)) {
-            rejectCompletion(false);
-            return;
-        }
-        if (reclaimed) {
-            sampleQueueOccupancy();
-            cq.consumerHead = consumer;
-            queueStats.cqReclaimed += reclaimed;
-            refreshQueueGauges();
-            sampleCurrentQueueOccupancy();
-            checkQueueConservation();
-        }
-        uint32_t slot = 0;
-        if (!pvrdma::ringHasSpace(cq.producerTail, cq.consumerHead,
-                                  cq.cqe, slot)) {
-            rejectCompletion(true);
-            return;
-        }
-        completionDma.cqSlot = slot;
-        completionDma.cqNextProducer = pvrdma::ringAdvance(
-            cq.producerTail, cq.cqe);
-        completionDma.cqProducerLe = htole(
-            completionDma.cqNextProducer);
-        completionDma.cqe = pvrdma::encodeCompletion(completionDma.record);
-        completionDma.stage = Stage::WriteCqe;
-        const uint32_t offset = completionDma.cqSlot * pvrdma::CqeSize;
-        descWrite(pciToDma(cq.pages[1 + offset / pvrdma::PageSize] +
-                          offset % pvrdma::PageSize),
-                 sizeof(completionDma.cqe),
-                 sys->isAtomicMode() ? nullptr : &completionDmaEvent,
-                 reinterpret_cast<uint8_t *>(&completionDma.cqe));
-        if (sys->isAtomicMode())
-            completionDmaDone();
-        return;
-      }
-      case Stage::WriteCqe:
-        completionDma.stage = Stage::PublishCqProducer;
-        descWrite(pciToDma(cq.pages[0] +
-                          offsetof(pvrdma::RingState, rx) +
-                          offsetof(pvrdma::Ring, producerTail)),
-                 sizeof(completionDma.cqProducerLe),
-                 sys->isAtomicMode() ? nullptr : &completionDmaEvent,
-                 reinterpret_cast<uint8_t *>(
-                     &completionDma.cqProducerLe));
-        if (sys->isAtomicMode())
-            completionDmaDone();
-        return;
-      case Stage::PublishCqProducer:
+    if (reclaimed) {
         sampleQueueOccupancy();
-        cq.producerTail = completionDma.cqNextProducer;
-        queueStats.cqPublished++;
-        if (completionDma.record.status !=
-            pvrdma::CompletionStatus::Success)
-            queueStats.cqErrorPublished++;
+        cq.consumerHead = consumer;
+        queueStats.cqReclaimed += reclaimed;
         refreshQueueGauges();
         sampleCurrentQueueOccupancy();
         checkQueueConservation();
-        finishCompletion();
-        return;
-      default:
-        panic("Invalid PVRDMA completion DMA stage");
     }
+    const uint32_t used = pvrdma::ringForwardDistance(
+        cq.producerTail, cq.consumerHead, cq.cqe);
+    const uint32_t space = cq.cqe - used;
+    if (!space) {
+        queueStats.cqPublicationBackpressured++;
+        engine.stage = CqEngine::Stage::Full;
+        return;
+    }
+    const size_t count = std::min<size_t>(space, engine.pending.size());
+    engine.batch.clear();
+    engine.cqes.clear();
+    for (size_t i = 0; i < count; ++i) {
+        engine.cqes.push_back(
+            pvrdma::encodeCompletion(engine.pending.front().record));
+        engine.batch.push_back(std::move(engine.pending.front()));
+        engine.pending.pop_front();
+    }
+    engine.stage = CqEngine::Stage::WriteCqes;
+    engine.writes = 0;
+    uint32_t producer = cq.producerTail;
+    size_t first = 0;
+    while (first < count) {
+        const uint32_t slot = pvrdma::ringSlot(producer, cq.cqe);
+        const uint32_t offset = slot * pvrdma::CqeSize;
+        size_t run = 1;
+        while (first + run < count && slot + run < cq.cqe &&
+               (offset + run * pvrdma::CqeSize) % pvrdma::PageSize)
+            ++run;
+        ++engine.writes;
+        issueDma(true, cq.pages[1 + offset / pvrdma::PageSize] +
+                     offset % pvrdma::PageSize,
+                 run * pvrdma::CqeSize,
+                 reinterpret_cast<uint8_t *>(engine.cqes.data() + first),
+                 false, [this, handle] { cqeWritten(handle); });
+        for (size_t i = 0; i < run; ++i)
+            producer = pvrdma::ringAdvance(producer, cq.cqe);
+        first += run;
+    }
+    engine.nextProducer = producer;
+}
+
+void
+Pvrdma::cqeWritten(uint32_t handle)
+{
+    auto &engine = cqEngines[handle];
+    panic_if(engine.stage != CqEngine::Stage::WriteCqes || !engine.writes,
+             "PVRDMA unexpected CQE write completion");
+    if (--engine.writes)
+        return;
+    const auto &cq = completionQueues.entries[handle];
+    engine.stage = CqEngine::Stage::Publish;
+    engine.producerLe = htole(engine.nextProducer);
+    issueDma(true, cq.pages[0] + offsetof(pvrdma::RingState, rx) +
+                 offsetof(pvrdma::Ring, producerTail),
+             sizeof(engine.producerLe),
+             reinterpret_cast<uint8_t *>(&engine.producerLe), false,
+             [this, handle] { cqPublished(handle); });
+}
+
+void
+Pvrdma::cqPublished(uint32_t handle)
+{
+    auto &engine = cqEngines[handle];
+    auto &cq = completionQueues.entries[handle];
+    sampleQueueOccupancy();
+    cq.producerTail = engine.nextProducer;
+    queueStats.cqBatches++;
+    for (const auto &work : engine.batch) {
+        queueStats.cqPublished++;
+        if (work.record.status != pvrdma::CompletionStatus::Success)
+            queueStats.cqErrorPublished++;
+    }
+    refreshQueueGauges();
+    sampleCurrentQueueOccupancy();
+    checkQueueConservation();
+    auto batch = std::move(engine.batch);
+    engine.batch.clear();
+    engine.stage = CqEngine::Stage::Idle;
+    if (engine.observeAfterPublish) {
+        engine.observeAfterPublish = false;
+        markDirty(pvrdma::QueueKind::Cq, handle);
+    }
+    for (auto &work : batch)
+        work.done();
+    markCq(handle);
 }
 
 void
@@ -3453,20 +2915,12 @@ Pvrdma::writeControl(uint32_t value)
 
     const auto control = static_cast<pvrdma::DeviceControl>(value);
     if (control == pvrdma::DeviceControl::Reset) {
-        const bool cancel_terminal = terminalCompletionBackpressured();
+        // A reset may cancel completions stuck behind full CQs, which the
+        // guest will never drain; anything else in flight refuses it.
         if (!pvrdma::stable(controlState) || queueDma.active() ||
-            completionBusy() || dmaPending() ||
-            (transportActive() && !cancel_terminal)) {
+            dmaPending() || (transportActive() && !backpressureOnly())) {
             operationError.set(regs.error, pvrdma::CommandError);
             return;
-        }
-        if (cancel_terminal && transport.leaseHeld) {
-            panic_if(!pvrdma::releaseMr(memoryRegions, transport.lease),
-                     "PVRDMA terminal reset lost its MR lease");
-            transport.leaseHeld = false;
-            if (transportWindowSegments > 1 && !sendWqes.empty() &&
-                sendWqes.front().consumer == transport.consumer)
-                sendWqes.front().leaseHeld = false;
         }
         resetDevice();
         return;
@@ -3488,6 +2942,8 @@ Pvrdma::startCommand(uint32_t value)
         operationError.set(regs.error, pvrdma::CommandError);
         return;
     }
+    // Commands may change any QP; prefetched RQ WQEs are refetched after.
+    invalidateRecvCaches();
 
     operationError.begin(regs.error);
     descRead(commandSlotDmaAddress, sizeof(command),
@@ -3510,15 +2966,8 @@ Pvrdma::commandReadDone()
         else
             qp_busy |= bit;
     }
-    if (completionBusy()) {
-        cq_busy |= uint64_t{1} << completionDma.record.cqHandle;
-        qp_busy |= uint64_t{1} << completionDma.record.qpHandle;
-    }
-    if (transport.active() && transport.qpHandle) {
-        qp_busy |= uint64_t{1} << transport.qpHandle;
-        if (transport.cqHandle)
-            cq_busy |= uint64_t{1} << transport.cqHandle;
-    }
+    // The datapath is idle while a command runs (startCommand requires it
+    // and frames are dropped outside Active), so only observations race.
     const bool target_busy = pvrdma::queueCommandTargetBusy(
         command, qp_busy, cq_busy);
     if (target_busy) {
@@ -3838,9 +3287,6 @@ Pvrdma::resetDevice()
     queueStats.cqResetDiscarded += queueStats.cqOutstanding.value();
     clearObservations();
     clearTransport();
-    if (completionDmaEvent.scheduled())
-        deschedule(completionDmaEvent);
-    completionDma.reset();
     regs.reset();
     regs.control = static_cast<uint32_t>(pvrdma::DeviceControl::Reset);
     regs.error = 0;
@@ -3865,7 +3311,6 @@ Pvrdma::resetDevice()
     objectTables.clear();
     objectTableIndex = 0;
     operationError.reset();
-    transportPaused = false;
     refreshQueueGauges();
     sampleCurrentQueueOccupancy();
     checkQueueConservation();
@@ -3894,27 +3339,47 @@ void
 Pvrdma::operationDone()
 {
     scheduleObservation();
-    scheduleTransport();
-    if (pvrdma::checkpointStable(controlState, dmaPending(),
-                                 observationQueued(), queueDma.active(),
-                                 completionBusy(), transportActive(),
-                                 runnableSq(), activeMr()))
-        signalDrainDone();
+    // A command may have moved a QP with posted SENDs to RTS.
+    for (uint32_t handle = 1; handle < pvrdma::ObjectTableEntries;
+         ++handle) {
+        const auto &qp = queuePairs.entries[handle];
+        if (qp.valid && qp.state == pvrdma::QpState::ReadyToSend &&
+            qp.sqProducerTail != qp.sqConsumerHead)
+            markQp(handle);
+    }
+    maybeDrained();
 }
 
 DrainState
 Pvrdma::drain()
 {
-    if (terminalCompletionBackpressured()) {
-        // Drain drops an unpublished terminal error CQE for either queue so
-        // the one-flight model can checkpoint; successes still wait for space.
-        transport.completionBackpressured = false;
-        transport.stage = transport.kind == pvrdma::QueueKind::Rq ?
-            TransportState::Stage::WriteRqConsumer :
-            TransportState::Stage::WriteSqConsumer;
+    // A full CQ the guest no longer polls would hold a terminal error CQE
+    // forever; drain drops those (their WQEs still retire), while success
+    // CQEs keep waiting for space.
+    for (auto &engine : cqEngines) {
+        if (engine.stage != CqEngine::Stage::Full ||
+            std::all_of(engine.pending.begin(), engine.pending.end(),
+                        [](const auto &work) {
+                            return work.record.status ==
+                                pvrdma::CompletionStatus::Success;
+                        }))
+            continue;
+        std::deque<CqWork> kept;
+        std::vector<std::function<void()>> dropped;
+        for (auto &work : engine.pending) {
+            if (work.record.status == pvrdma::CompletionStatus::Success)
+                kept.push_back(std::move(work));
+            else
+                dropped.push_back(std::move(work.done));
+        }
+        engine.pending = std::move(kept);
+        if (engine.pending.empty())
+            engine.stage = CqEngine::Stage::Idle;
+        for (auto &done : dropped)
+            done();
     }
     scheduleObservation();
-    scheduleTransport();
+    kickDatapath();
     return pvrdma::checkpointStable(controlState, dmaPending(),
                                     observationQueued(), queueDma.active(),
                                     completionBusy(), transportActive(),
@@ -4183,7 +3648,6 @@ Pvrdma::unserialize(CheckpointIn &cp)
         arrayParamIn(cp, "pages", qp.pages);
     }
     operationError.reset();
-    transportPaused = false;
 
     panic_if(!pvrdma::stable(controlState),
              "PVRDMA checkpoint contains transient control state");
@@ -4198,7 +3662,6 @@ Pvrdma::unserialize(CheckpointIn &cp)
              "PVRDMA checkpoint has inconsistent object tables");
     clearObservations();
     clearTransport();
-    completionDma.reset();
     pendingCreate = pvrdma::PendingCreateKind::None;
     mrBuild = {};
     cqBuild = {};
