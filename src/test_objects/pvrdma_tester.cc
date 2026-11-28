@@ -293,7 +293,7 @@ PvrdmaTester::startup()
     if (testMode == "timing-observation" || testMode == "stats-reset" ||
         testMode == "checkpoint-observation-save" ||
         testMode == "checkpoint-observation-restore")
-        rdma->transportPaused = true;
+        rdma->datapathPaused = true;
     if (!peerRdma) {
         panic_if(rdma->interface.recvPacket(nullptr),
                  "PVRDMA foundation accepted an inbound packet");
@@ -771,7 +771,11 @@ PvrdmaTester::submitCompletion(pvrdma::CompletionOpcode opcode,
     record.status = status;
     record.byteLength = byte_length;
     record.sourceQp = source_qp;
-    return rdma->submitCompletion(record);
+    // The CQ writer queues any valid record; an invalid one is a device bug.
+    if (!rdma->validCompletion(record))
+        return pvrdma::CompletionSubmitResult::Rejected;
+    rdma->submitCompletion(record, [] {});
+    return pvrdma::CompletionSubmitResult::Queued;
 }
 
 void
@@ -1413,35 +1417,28 @@ PvrdmaTester::runCompletionErrors()
         moveQueuePairToRtsAtomic();
         statistics::reset();
 
+        // The datapath only submits records for live QP/CQ pairs; a stale
+        // generation or wrong CQ fails validation (and panics on submit).
         pvrdma::CompletionRecord stale;
         stale.cqHandle = stale.qpHandle = 1;
         stale.cqGeneration = rdma->completionQueues.entries[1].generation;
         stale.qpGeneration = rdma->queuePairs.entries[1].generation + 1;
         stale.opcode = pvrdma::CompletionOpcode::Send;
-        panic_if(rdma->submitCompletion(stale) !=
-                     pvrdma::CompletionSubmitResult::Rejected,
-                 "PVRDMA stale completion was accepted");
+        panic_if(rdma->validCompletion(stale),
+                 "PVRDMA stale completion validated");
         auto &qp = rdma->queuePairs.entries[1];
-        const auto saved_state = qp.state;
-        qp.state = pvrdma::QpState::Reset;
-        panic_if(submitCompletion(pvrdma::CompletionOpcode::Send,
-                                  pvrdma::CompletionStatus::Success, 1) !=
-                     pvrdma::CompletionSubmitResult::Rejected,
-                 "PVRDMA completion accepted an invalid QP state");
-        qp.state = saved_state;
         const uint32_t saved_cq = qp.sendCqHandle;
         qp.sendCqHandle = 2;
         panic_if(submitCompletion(pvrdma::CompletionOpcode::Send,
                                   pvrdma::CompletionStatus::Success, 2) !=
                      pvrdma::CompletionSubmitResult::Rejected,
-                 "PVRDMA completion accepted a wrong CQ association");
+                 "PVRDMA completion validated a wrong CQ association");
         qp.sendCqHandle = saved_cq;
         rdma->completionQueues.entries[1].armFlags =
             static_cast<uint32_t>(pvrdma::CqArmMode::Any);
         panic_if(read<pvrdma::Ring>(CqLeafAddress +
                      offsetof(pvrdma::RingState, rx)).producerTail ||
-                     read<uint64_t>(CqLeafAddress + pvrdma::PageSize) ||
-                     statValue(prefix + "cqPublicationRejected") != 3,
+                     read<uint64_t>(CqLeafAddress + pvrdma::PageSize),
                  "PVRDMA rejected completion performed a partial write");
 
         auto &cq = rdma->completionQueues.entries[1];
@@ -1467,7 +1464,6 @@ PvrdmaTester::runCompletionErrors()
                      rdma->completionQueues.entries[1].armFlags !=
                          static_cast<uint32_t>(pvrdma::CqArmMode::Any) ||
                      statValue(prefix + "cqPublicationBackpressured") != 1 ||
-                     statValue(prefix + "cqPublicationRejected") != 3 ||
                      statValue(prefix + "cqPublished") != 0 ||
                      statValue(prefix + "conservationViolations") != 0,
                  "PVRDMA full CQ partially published a completion");
@@ -1481,6 +1477,8 @@ PvrdmaTester::runCompletionErrors()
                                   0x2222, 32, 1) !=
                      pvrdma::CompletionSubmitResult::Queued,
                  "PVRDMA malformed CQ preflight was not queued");
+        // A poll doorbell retries the full CQ writer against the new ring.
+        ringDoorbell(pvrdma::CqPollAction, 1, true);
         timingStage = TimingStage::CompletionMalformed;
         schedule(testEvent, curTick() + microseconds(10));
         return;
@@ -1493,16 +1491,14 @@ PvrdmaTester::runCompletionErrors()
                          static_cast<uint32_t>(pvrdma::CqArmMode::Any) ||
                      (rdma->regs.pendingCauses &
                       pvrdma::InterruptCauseCompletion) ||
-                     statValue(prefix + "cqPublicationRejected") != 4 ||
+                     statValue(prefix + "ringObservationsRejected") != 1 ||
                      statValue(prefix + "cqPublicationBackpressured") != 1 ||
                      statValue(prefix + "cqPublished") != 0 ||
                      statValue(prefix + "conservationViolations") != 0,
                  "PVRDMA malformed CQ partially published a completion");
-        rdma->pendingErrorPacket = std::make_shared<EthPacketData>(1);
-        rdma->runTransport();
-        panic_if(rdma->pendingErrorPacket ||
-                     rdma->drain() != DrainState::Drained,
-                 "PVRDMA no-peer reverse error did not drain");
+        // Held completions keep the device busy: no drain, no checkpoint.
+        panic_if(rdma->drain() != DrainState::Draining,
+                 "PVRDMA drained with completions held by a blocked CQ");
         inform("PVRDMA completion rejection/backpressure test passed");
         exitSimLoop("PVRDMA completion error test passed");
         return;
@@ -1534,27 +1530,16 @@ PvrdmaTester::runCompletion()
         ring.producerTail = ring.consumerHead = htole(uint32_t{126});
         write(CqLeafAddress + offsetof(pvrdma::RingState, rx), ring);
         ringDoorbell(pvrdma::CqArmAnyAction, 1, true);
+        // The CQ writer queues behind a pending ARM observation.
         panic_if(submitCompletion(pvrdma::CompletionOpcode::Send,
                                   pvrdma::CompletionStatus::Success,
                                   0x1111222233334444) !=
-                     pvrdma::CompletionSubmitResult::Busy,
-                 "PVRDMA completion ignored queued ARM observation");
-        timingStage = TimingStage::CompletionSendDone;
-        schedule(testEvent, curTick() + microseconds(10));
+                     pvrdma::CompletionSubmitResult::Queued,
+                 "PVRDMA completion was not queued");
+        timingStage = TimingStage::CompletionReceiveDone;
+        schedule(testEvent, curTick() + microseconds(20));
         return;
       }
-      case TimingStage::CompletionSendDone:
-        panic_if(submitCompletion(pvrdma::CompletionOpcode::Send,
-                                  pvrdma::CompletionStatus::Success,
-                                  0x1111222233334444) !=
-                     pvrdma::CompletionSubmitResult::Queued ||
-                 submitCompletion(pvrdma::CompletionOpcode::Send,
-                                  pvrdma::CompletionStatus::Success, 2) !=
-                     pvrdma::CompletionSubmitResult::Busy,
-                 "PVRDMA completion single-flight admission failed");
-        timingStage = TimingStage::CompletionReceiveDone;
-        schedule(testEvent, curTick() + microseconds(10));
-        return;
       case TimingStage::CompletionReceiveDone: {
         const auto cqe = read<pvrdma::CompletionQueueElement>(
             CqLeafAddress + pvrdma::PageSize + 62 * pvrdma::CqeSize);
@@ -2555,8 +2540,16 @@ PvrdmaTester::setupPairEndpoint(
     mr.end = mr.start + mr.length;
     for (uint32_t i = 0; i < 64; ++i)
         mr.pages.push_back(mr_page + uint64_t{i} * pvrdma::PageSize);
-    device.receivePayloadDmaStarts = 0;
     device.queueStatsReset();
+    payloadWriteBase[&device] = device.dmaStats.payloadDmaWrites.value();
+}
+
+uint64_t
+PvrdmaTester::receivePayloadDmas(const Pvrdma &device) const
+{
+    const auto base = payloadWriteBase.find(&device);
+    return device.dmaStats.payloadDmaWrites.value() -
+        (base == payloadWriteBase.end() ? 0 : base->second);
 }
 
 void
@@ -3402,12 +3395,11 @@ PvrdmaTester::runPipelinePair()
         schedule(testEvent, curTick() + microseconds(100));
         return;
       case TimingStage::PipelineSample:
-        if (rdma->sendWqes.size() > 1) {
+        if (rdma->requesters[1].entries.size() > 1) {
+            const auto &sends = rdma->requesters[1].entries;
             sawMultipleWqes = true;
-            sawCrossWqeFlight |=
-                rdma->sendWqes[1].sentSegments &&
-                rdma->sendWqes.front().ackedSegments <
-                    rdma->sendWqes.front().segmentCount;
+            sawCrossWqeFlight |= sends[1].sentSegments &&
+                sends.front().ackedSegments < sends.front().segmentCount;
         }
         if (rdma->transportActive() || peerRdma->transportActive() ||
             rdma->queuePairs.entries[1].sqConsumerHead != Messages ||
@@ -3607,7 +3599,6 @@ PvrdmaTester::runTransportReviewInterleaving()
 {
     using Direction = PvrdmaTestLink::Direction;
     using Opcode = pvrdma::rocev2::Opcode;
-    using Stage = Pvrdma::TransportState::Stage;
     using Syndrome = pvrdma::rocev2::Syndrome;
     const bool loading = testMode.find("-load-") != std::string::npos;
     const bool future = testMode.find("-future-") != std::string::npos;
@@ -3648,29 +3639,33 @@ PvrdmaTester::runTransportReviewInterleaving()
         return;
       }
       case TimingStage::ReviewWait: {
-        if (!loading && reliabilityCase == 0 && rdma->sendWqes.size() == 2 &&
-            rdma->sendWqes.back().sentSegments == 1 &&
+        const auto &requester = rdma->requesters[1];
+        const auto &sends = requester.entries;
+        if (!loading && reliabilityCase == 0 && sends.size() == 2 &&
+            sends.back().sentSegments == 1 &&
             testLink->heldPackets() == 1) {
             panic_if(!testLink->release({Direction::Int1ToInt0,
                          Opcode::Acknowledge, Syndrome::Ack, 0x100}),
                      "PVRDMA first ACK was not releasable for retirement");
             reliabilityCase = 1;
         }
-        const bool reached = rdma->sendWqes.size() == 2 &&
-            rdma->memoryRegions.entries[1].activeReferences == 2 &&
-            (loading ?
-                (rdma->transport.sendLoading && rdma->transport.dmaBusy &&
-                 rdma->transport.stage == Stage::ReadSqPayload &&
-                 rdma->sendWqes.front().sentSegments == 1) :
-                (!rdma->transport.sendLoading &&
-                 rdma->transport.stage == (cq_retirement ?
-                     Stage::WaitSendCq : Stage::WriteSqConsumer) &&
-                 (cq_retirement ? rdma->completionBusy() :
-                                  rdma->transport.dmaBusy) &&
-                 rdma->transport.consumer ==
-                     rdma->sendWqes.front().consumer &&
-                 rdma->sendWqes.front().ackedSegments == 1 &&
-                 rdma->sendWqes.back().sentSegments == 1));
+        // Per-QP equivalents of the old single-flight review points: the
+        // second WQE's payload read in flight, the first WQE's CQE being
+        // written, or its SQ consumer write in flight.
+        const bool reached = loading ?
+            (sends.size() == 2 &&
+             rdma->memoryRegions.entries[1].activeReferences == 2 &&
+             sends.front().sentSegments == 1 && sends.back().loaded &&
+             sends.back().dmaInFlight) :
+            cq_retirement ?
+            (sends.size() == 2 &&
+             rdma->memoryRegions.entries[1].activeReferences == 2 &&
+             sends.front().completing && rdma->completionBusy() &&
+             sends.front().ackedSegments == 1 &&
+             sends.back().sentSegments == 1) :
+            (sends.size() == 1 && requester.consumer.busy &&
+             rdma->memoryRegions.entries[1].activeReferences == 1 &&
+             sends.front().sentSegments == 1);
         if (!reached) {
             panic_if(++busyPolls > 200000,
                      "PVRDMA review interleaving was unreachable");
@@ -3693,30 +3688,33 @@ PvrdmaTester::runTransportReviewInterleaving()
         return;
       }
       case TimingStage::ReviewInject:
-        panic_if(future && rdma->sendWqes.size() != 2,
+      {
+        const auto &requester = rdma->requesters[1];
+        const auto &sends = requester.entries;
+        const bool consumer = !loading && !cq_retirement;
+        panic_if(future && sends.size() != (consumer ? 1 : 2),
                  "PVRDMA future Sequence NAK discarded an unretired WQE");
-        panic_if(rdma->transport.stage != (loading ? Stage::ReadSqPayload :
-                     cq_retirement ? Stage::WaitSendCq :
-                                     Stage::WriteSqConsumer) ||
-                     (cq_retirement ? !rdma->completionBusy() :
-                                      !rdma->transport.dmaBusy) ||
-                     rdma->transport.consumer !=
-                         rdma->sendWqes.front().consumer ||
-                     rdma->memoryRegions.entries[1].activeReferences != 2,
+        panic_if((loading ? !sends.back().dmaInFlight :
+                  cq_retirement ? !rdma->completionBusy() ||
+                                  !sends.front().completing :
+                                  !requester.consumer.busy) ||
+                     rdma->memoryRegions.entries[1].activeReferences !=
+                         (consumer ? 1 : 2),
                  "PVRDMA response replaced active DMA/retirement ownership");
+        // A NAK at the loading WQE fails it and discards the WQE behind it.
         panic_if((syndrome == Syndrome::SequenceNak && !future &&
-                  !rdma->sendRetryActive) ||
+                  !requester.retrying) ||
                      (syndrome == Syndrome::Rnr &&
-                      (!rdma->sendRnrWait ||
-                       !rdma->transportTimerEvent.scheduled())) ||
+                      (!requester.rnrWait || !requester.timer->scheduled())) ||
                      (terminal &&
-                      (!rdma->sendPipelineFailed ||
-                       !rdma->sendWqes[loading ? 0 : 1].terminalQpError ||
-                       (loading && !rdma->sendAbortLoading))),
+                      (!requester.failed || !sends[loading ? 0 :
+                                                  consumer ? 0 : 1].failed ||
+                       (loading && !sends.back().discard))),
                  "PVRDMA review response did not retain send-side state");
         timingStage = TimingStage::ReviewVerify;
         schedule(testEvent, curTick() + microseconds(10000));
         return;
+      }
       case TimingStage::ReviewVerify: {
         const uint32_t completed = terminal && loading ? 1 : 2;
         const uint32_t receive_completed = terminal && loading ? 1 : 2;
@@ -3777,9 +3775,9 @@ PvrdmaTester::runTransportReviewInterleaving()
                          receive_completed ||
                      rdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->memoryRegions.entries[1].activeReferences ||
-                     !rdma->sendWqes.empty() || rdma->sendQpHandle ||
-                     rdma->sendRetryActive || rdma->sendRnrWait ||
-                     rdma->transportDmaBusy() || rdma->completionBusy() ||
+                     !rdma->requesters[1].entries.empty() || rdma->requesters[1].open ||
+                     rdma->requesters[1].retrying || rdma->requesters[1].rnrWait ||
+                     rdma->dmaOutstanding || rdma->completionBusy() ||
                      rdma->dmaPending() || rdma->transportActive() ||
                      peerRdma->transportActive() ||
                      rdma->drain() != DrainState::Drained ||
@@ -3793,8 +3791,8 @@ PvrdmaTester::runTransportReviewInterleaving()
                            .value()),
                  "PVRDMA review interleaving completion/accounting mismatch");
         panic_if(future &&
-                     (rdma->sendPipelineFailed ||
-                      rdma->transportTimerEvent.scheduled() ||
+                     (rdma->requesters[1].failed ||
+                      rdma->requesters[1].timer->scheduled() ||
                       rdma->transportStats.txSegmentsAcknowledged.value() !=
                           1 ||
                       rdma->transportStats.txSegmentsAbandoned.value() != 1 ||
@@ -3859,7 +3857,7 @@ PvrdmaTester::runTransportReviewPrefix()
                              .value() != 1 ||
                      rdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->memoryRegions.entries[1].activeReferences ||
-                     !rdma->sendWqes.empty() || rdma->sendQpHandle ||
+                     !rdma->requesters[1].entries.empty() || rdma->requesters[1].open ||
                      rdma->transportActive() || peerRdma->transportActive() ||
                      rdma->drain() != DrainState::Drained ||
                      peerRdma->drain() != DrainState::Drained ||
@@ -3904,12 +3902,11 @@ PvrdmaTester::runTransportReviewRnr()
                                 Syndrome::Ack, 0x101});
             testLink->holdOnce({Direction::Int0ToInt1, Opcode::SendLast,
                                 Syndrome::Ack, 0x102});
+            // The stale continuations are ahead of the expected PSN: the
+            // responder sends one Sequence NAK until 0x100 arrives.
             testLink->holdOnce({Direction::Int1ToInt0,
                                 Opcode::Acknowledge,
-                                Syndrome::InvalidRequestNak, 0x100});
-            testLink->holdOnce({Direction::Int1ToInt0,
-                                Opcode::Acknowledge,
-                                Syndrome::InvalidRequestNak, 0x100});
+                                Syndrome::SequenceNak, 0x100});
         }
         postReliabilitySend(Length);
         timingStage = zero ? TimingStage::ReviewVerify :
@@ -3919,17 +3916,17 @@ PvrdmaTester::runTransportReviewRnr()
         return;
       }
       case TimingStage::ReviewWait:
-        if (!rdma->sendRnrWait ||
-            !rdma->transportTimerEvent.scheduled() ||
+        if (!rdma->requesters[1].rnrWait ||
+            !rdma->requesters[1].timer->scheduled() ||
             testLink->heldPackets() != 2) {
             panic_if(++busyPolls > 200000,
                      "PVRDMA multisegment RNR wait was unreachable");
             schedule(testEvent, curTick() + sim_clock::as_int::ns);
             return;
         }
-        panic_if(rdma->sendWqes.size() != 1 ||
-                     rdma->sendWqes.front().sentSegments != 3 ||
-                     rdma->sendWqes.front().rnrRetryRemaining != 1 ||
+        panic_if(rdma->requesters[1].entries.size() != 1 ||
+                     rdma->requesters[1].entries.front().sentSegments != 3 ||
+                     rdma->requesters[1].entries.front().rnrRetryRemaining != 1 ||
                      rdma->memoryRegions.entries[1].activeReferences != 1,
                  "PVRDMA RNR wait did not retain its WQE lease/budget");
         postReliabilityReceive(Length);
@@ -3943,32 +3940,29 @@ PvrdmaTester::runTransportReviewRnr()
         schedule(testEvent, curTick() + sim_clock::as_int::ns);
         return;
       case TimingStage::ReviewRnrStale:
-        if (testLink->heldPackets() != 2) {
+        if (testLink->heldPackets() != 1) {
             panic_if(++busyPolls > 200000,
                      "PVRDMA stale continuation NAKs were not emitted");
             schedule(testEvent, curTick() + sim_clock::as_int::ns);
             return;
         }
-        panic_if(!rdma->sendRnrWait ||
-                     !rdma->transportTimerEvent.scheduled() ||
-                     rdma->sendWqes.size() != 1 ||
-                     rdma->sendWqes.front().rnrRetryRemaining != 1 ||
+        panic_if(!rdma->requesters[1].rnrWait ||
+                     !rdma->requesters[1].timer->scheduled() ||
+                     rdma->requesters[1].entries.size() != 1 ||
+                     rdma->requesters[1].entries.front().rnrRetryRemaining != 1 ||
                      rdma->memoryRegions.entries[1].activeReferences != 1 ||
                      !testLink->release({Direction::Int1ToInt0,
-                         Opcode::Acknowledge, Syndrome::InvalidRequestNak,
-                         0x100}) ||
-                     !testLink->release({Direction::Int1ToInt0,
-                         Opcode::Acknowledge, Syndrome::InvalidRequestNak,
+                         Opcode::Acknowledge, Syndrome::SequenceNak,
                          0x100}),
                  "PVRDMA RNR wait did not retain stale wire NAKs");
         timingStage = TimingStage::ReviewInject;
         schedule(testEvent, curTick() + sim_clock::as_int::ns);
         return;
       case TimingStage::ReviewInject:
-        panic_if(!rdma->sendRnrWait ||
-                     !rdma->transportTimerEvent.scheduled() ||
-                     rdma->sendWqes.size() != 1 ||
-                     rdma->sendWqes.front().rnrRetryRemaining != 1 ||
+        panic_if(!rdma->requesters[1].rnrWait ||
+                     !rdma->requesters[1].timer->scheduled() ||
+                     rdma->requesters[1].entries.size() != 1 ||
+                     rdma->requesters[1].entries.front().rnrRetryRemaining != 1 ||
                      rdma->memoryRegions.entries[1].activeReferences != 1 ||
                      testLink->heldPackets() || testLink->pendingRules(),
                  "PVRDMA stale continuation NAK overrode RNR wait");
@@ -4011,9 +4005,9 @@ PvrdmaTester::runTransportReviewRnr()
                        rdma->queueStats.cqErrorPublished.value() != 1)) ||
                      rdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->memoryRegions.entries[1].activeReferences ||
-                     !rdma->sendWqes.empty() || rdma->sendQpHandle ||
-                     rdma->sendRetryActive || rdma->sendRnrWait ||
-                     rdma->transportTimerEvent.scheduled() ||
+                     !rdma->requesters[1].entries.empty() || rdma->requesters[1].open ||
+                     rdma->requesters[1].retrying || rdma->requesters[1].rnrWait ||
+                     rdma->requesters[1].timer->scheduled() ||
                      rdma->transportActive() || peerRdma->transportActive() ||
                      rdma->drain() != DrainState::Drained ||
                      peerRdma->drain() != DrainState::Drained ||
@@ -4066,7 +4060,7 @@ PvrdmaTester::runReliabilityPair()
             testLink->dropOnce(frame_id(Direction::Int0ToInt1,
                 pvrdma::rocev2::Opcode::SendOnly, psn));
         } else if (reliabilityCase == 1) {
-            reliabilityRxDmasBefore = peerRdma->receivePayloadDmaStarts;
+            reliabilityRxDmasBefore = receivePayloadDmas(*peerRdma);
             testLink->duplicateOnce(frame_id(Direction::Int0ToInt1,
                 pvrdma::rocev2::Opcode::SendOnly, psn));
         } else if (reliabilityCase == 2) {
@@ -4103,7 +4097,7 @@ PvrdmaTester::runReliabilityPair()
         return;
       }
       case TimingStage::ReliabilityRnrPostRq:
-        panic_if(!rdma->transportTimerEvent.scheduled() ||
+        panic_if(!rdma->requesters[1].timer->scheduled() ||
                      rdma->drain() != DrainState::Draining ||
                      !rdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->memoryRegions.entries[1].activeReferences,
@@ -4117,12 +4111,12 @@ PvrdmaTester::runReliabilityPair()
         const PvrdmaTestLink::FrameId ack{
             Direction::Int1ToInt0, pvrdma::rocev2::Opcode::Acknowledge,
             pvrdma::rocev2::Syndrome::Ack, qp.attributes.sendPsn};
-        panic_if(!rdma->transportTimerEvent.scheduled() ||
+        panic_if(!rdma->requesters[1].timer->scheduled() ||
                      !testLink->releaseAt(
-                         ack, rdma->transportTimerEvent.when()),
+                         ack, rdma->requesters[1].timer->when()),
                  "PVRDMA exact-deadline ACK setup failed");
         timingStage = TimingStage::ReliabilityVerify;
-        schedule(testEvent, rdma->transportTimerEvent.when() +
+        schedule(testEvent, rdma->requesters[1].timer->when() +
             microseconds(100));
         return;
       }
@@ -4248,7 +4242,7 @@ PvrdmaTester::runReliabilityPair()
                      peerRdma->queuePairs.entries[1].finalReplay.finalOpcode !=
                          pvrdma::sendOpcode(segments - 1, segments) ||
                      (reliabilityCase == 1 &&
-                      peerRdma->receivePayloadDmaStarts !=
+                      receivePayloadDmas(*peerRdma) !=
                           reliabilityRxDmasBefore + 1) ||
                      (reliabilityCase == 4 &&
                       (rdma->queuePairs.entries[1].attributes.sendPsn != 1 ||
@@ -4283,12 +4277,17 @@ PvrdmaTester::runReliabilityPair()
                 frame, {packet->data, packet->bufLength});
             panic_if(!encoded, "PVRDMA mutated-MAC replay failed encode");
             packet->length = packet->simLength = encoded.size;
-            const auto decoded = pvrdma::rocev2::decode(
-                {packet->data, packet->bufLength}, packet->length);
-            panic_if(!decoded || peerRdma->replayFinal(decoded.packet) ||
-                         peerRdma->transportActive() ||
+            // A replay to the mutated MAC is not a duplicate of the
+            // committed SEND: it must not be re-acknowledged.
+            const auto duplicates =
+                peerRdma->transportStats.rxDuplicateDataFrames.value();
+            panic_if(!peerRdma->recvTransportPacket(packet) ||
+                         peerRdma->transportStats.rxDuplicateDataFrames
+                                 .value() != duplicates ||
+                         peerRdma->responders[1].control.pending ||
                          replay.localMac == changed_mac,
                      "PVRDMA replay accepted a mutated local MAC");
+            peerRdma->pendingErrorPacket.reset();
             write(PeerRegisterBarAddress + pvrdma::RegMacHigh,
                   htole(uint32_t{0x0200}), MmioFlags);
         }
@@ -4369,17 +4368,15 @@ bool
 PvrdmaTester::sendAwaitingAck(uint16_t acknowledged, uint16_t segments,
                              uint8_t retries) const
 {
-    if (rdma->transportWindowSegments == 1) {
-        const auto &send = rdma->transport;
-        return send.stage == Pvrdma::TransportState::Stage::WaitResponse &&
-            send.leaseHeld && send.segmentIndex == acknowledged &&
-            send.segmentCount == segments && send.retryRemaining == retries;
-    }
-    if (rdma->sendWqes.size() != 1)
+    const auto &entries = rdma->requesters[1].entries;
+    if (entries.size() != 1)
         return false;
-    const auto &send = rdma->sendWqes.front();
-    return send.leaseHeld && !send.terminalQpError &&
-        send.ackedSegments == acknowledged && send.sentSegments == segments &&
+    const auto &send = entries.front();
+    // The window caps how many segments past the acknowledged prefix are out.
+    const uint32_t sent = std::min<uint32_t>(
+        segments, acknowledged + rdma->transportWindowSegments);
+    return send.leaseHeld && !send.failed &&
+        send.ackedSegments == acknowledged && send.sentSegments == sent &&
         send.segmentCount == segments && send.retryRemaining == retries;
 }
 
@@ -4444,9 +4441,9 @@ PvrdmaTester::runReliabilityTimeoutZeroPair()
       }
       case TimingStage::ReliabilityTimeoutZeroObserve: {
         auto &qp = rdma->queuePairs.entries[1];
-        panic_if(rdma->transportTimerEvent.scheduled() ||
+        panic_if(rdma->requesters[1].timer->scheduled() ||
                      !sendAwaitingAck(0, 1, 2) ||
-                     rdma->transport.retryPending ||
+                     rdma->requesters[1].retrying ||
                      qp.state != pvrdma::QpState::ReadyToSend ||
                      qp.sqConsumerHead ||
                      rdma->completionQueues.entries[1].producerTail ||
@@ -4533,18 +4530,18 @@ PvrdmaTester::runReliabilityInvalidPair()
       case TimingStage::ReliabilityInvalidInject: {
         auto &receiver = *peerRdma;
         const size_t held = rdma->transportWindowSegments == 1 ? 1 : 2;
+        // Partial: the first segment is accepted, the message is open.
+        const uint32_t live =
+            receiver.queuePairs.entries[1].attributes.receivePsn;
         panic_if(testLink->heldPackets() != held ||
-                     !receiver.transport.active() ||
-                     receiver.transport.stage !=
-                         Pvrdma::TransportState::Stage::WaitReceiveData ||
-                     receiver.transport.acceptedSegmentIndex != 0,
+                     !receiver.responders[1].inMessage ||
+                     live != pvrdma::advancePsn(pvrdma::rocev2::Field24Mask),
                  "PVRDMA invalid continuation setup did not become partial");
         const uint8_t payload = 0x5a;
         pvrdma::rocev2::Packet frame;
         frame.opcode = Opcode::SendLast;
         frame.destinationQpn = 1;
-        frame.psn = pvrdma::advancePsn(
-            pvrdma::advancePsn(receiver.transport.acceptedPsn));
+        frame.psn = pvrdma::advancePsn(live);
         frame.payload = {&payload, 1};
         const pvrdma::rocev2::MacAddress sender_mac =
             {0x02, 0, 0, 0, 0, 1};
@@ -4758,10 +4755,9 @@ PvrdmaTester::runReliabilityUnrelatedPair()
         auto &receiver = *peerRdma;
         const size_t held = rdma->transportWindowSegments == 1 ? 1 : 2;
         panic_if(testLink->heldPackets() != held ||
-                     !receiver.transport.active() ||
-                     receiver.transport.stage !=
-                         Pvrdma::TransportState::Stage::WaitReceiveData ||
-                     receiver.transport.acceptedSegmentIndex != 0,
+                     !receiver.responders[1].inMessage ||
+                     receiver.queuePairs.entries[1].attributes.receivePsn !=
+                         0x101,
                  "PVRDMA unrelated continuation setup did not become partial");
         const uint8_t payload = 0xa5;
         pvrdma::rocev2::Packet frame;
@@ -4779,20 +4775,23 @@ PvrdmaTester::runReliabilityUnrelatedPair()
       case TimingStage::ReliabilityUnrelatedVerify: {
         const auto &receiver = *peerRdma;
         const size_t held = rdma->transportWindowSegments == 1 ? 1 : 2;
+        // QP 1 still holds exactly its partial message: one accepted
+        // 1 KiB segment into one leased RQ WQE.
+        const auto &responder = receiver.responders[1];
+        const auto open = std::count_if(
+            responder.entries.begin(), responder.entries.end(),
+            [](const auto &entry) { return entry.assigned; });
+        const auto *partial = open ? &*std::find_if(
+            responder.entries.begin(), responder.entries.end(),
+            [](const auto &entry) { return entry.assigned; }) : nullptr;
         panic_if(testLink->pendingRules() || testLink->heldPackets() != held ||
                      receiver.pendingErrorPacket ||
-                     receiver.transport.stage !=
-                         Pvrdma::TransportState::Stage::WaitReceiveData ||
-                     receiver.transport.remoteMac != sender_mac ||
-                     receiver.transport.remoteQpn != 1 ||
-                     receiver.transport.localQpn != 1 ||
-                     receiver.transport.totalLength != pvrdma::FixedMtu ||
-                     receiver.transport.segmentIndex != 0 ||
-                     receiver.transport.acceptedSegmentIndex != 0 ||
-                     receiver.transport.psn != 0x100 ||
-                     receiver.transport.acceptedPsn != 0x100 ||
-                     receiver.transport.livePsn != 0x101 ||
-                     !receiver.transport.leaseHeld ||
+                     receiver.responders[2].control.pending ||
+                     responder.control.pending || !responder.inMessage ||
+                     open != 1 || partial->length != pvrdma::FixedMtu ||
+                     partial->lastArrived || !partial->leaseHeld ||
+                     receiver.queuePairs.entries[1].attributes.receivePsn !=
+                         0x101 ||
                      receiver.memoryRegions.entries[1].activeReferences != 1 ||
                      receiver.queuePairs.entries[1].rqConsumerHead,
                  "PVRDMA unrelated continuation disturbed active receive");
@@ -4864,9 +4863,9 @@ PvrdmaTester::runReliabilityCqPair()
                      "PVRDMA CQ-backpressure payload mismatch at %u", i);
         const auto drain_state = peerRdma->drain();
         panic_if(!sendAwaitingAck(1, 2, 1) ||
-                     peerRdma->transport.stage !=
-                         Pvrdma::TransportState::Stage::WaitReceiveCq ||
-                     !peerRdma->transport.completionBackpressured ||
+                     peerRdma->cqEngines[1].stage !=
+                         Pvrdma::CqEngine::Stage::Full ||
+                     peerRdma->cqEngines[1].pending.size() != 1 ||
                      rdma->queuePairs.entries[1].sqConsumerHead != 0 ||
                      peerRdma->queuePairs.entries[1].rqConsumerHead != 0 ||
                      rdma->completionQueues.entries[1].producerTail != 0 ||
@@ -4952,14 +4951,15 @@ PvrdmaTester::runReliabilityCqAbortPair()
         return;
       }
       case TimingStage::ReliabilityCqAbortHeld: {
-        if (peerRdma->transport.stage !=
-                Pvrdma::TransportState::Stage::WaitReceiveData) {
+        const auto &responder = peerRdma->responders[1];
+        if (!responder.inMessage || receivePayloadDmas(*peerRdma) != 1 ||
+            peerRdma->transportStats.rxNewDataSegmentsCommitted.value() != 1) {
             schedule(testEvent, curTick() + microseconds(1));
             return;
         }
-        panic_if(!peerRdma->transport.leaseHeld ||
-                     !peerRdma->transportTimerEvent.scheduled() ||
-                     peerRdma->receivePayloadDmaStarts != 1,
+        panic_if(responder.entries.empty() ||
+                     !responder.entries.front().leaseHeld ||
+                     !responder.idleTimer->scheduled(),
                  "PVRDMA late-overflow FIRST did not become partial");
         const uint8_t payload = 0x5a;
         pvrdma::rocev2::Packet last;
@@ -4989,14 +4989,16 @@ PvrdmaTester::runReliabilityCqAbortPair()
                      letoh(error.workRequestId) != 0x9000 ||
                      letoh(error.opcode) != 128 ||
                      letoh(error.status) != 1 ||
-                     letoh(error.byteLength) != Length ||
+                     // Error byte_len is undefined in verbs; the model
+                     // counts bytes through the failing segment.
+                     letoh(error.byteLength) != Length + 1 ||
                      letoh(error.sourceQp) != 1 || qp.finalReplay.valid ||
                      qp.responderMsn ||
-                     peerRdma->receivePayloadDmaStarts != 1 ||
+                     receivePayloadDmas(*peerRdma) != 1 ||
                      peerRdma->queueStats.rqConsumed.value() != 1 ||
                      peerRdma->queueStats.cqErrorPublished.value() != 1 ||
                      peerRdma->memoryRegions.entries[1].activeReferences ||
-                     peerRdma->transportTimerEvent.scheduled() ||
+                     peerRdma->responders[1].idleTimer->scheduled() ||
                      peerRdma->transportActive() ||
                      peerRdma->queueStats.conservationViolations.value(),
                  "PVRDMA late receive overflow did not retire the RQ");
@@ -5026,7 +5028,6 @@ void
 PvrdmaTester::runTerminalBackpressurePair()
 {
     using Opcode = pvrdma::rocev2::Opcode;
-    using TransportStage = Pvrdma::TransportState::Stage;
     static constexpr uint32_t Length = pvrdma::FixedMtu;
     static constexpr uint64_t Marker = 0xfeedfacecafebeef;
     const bool overflow = testMode.find("overflow") != std::string::npos;
@@ -5078,15 +5079,17 @@ PvrdmaTester::runTerminalBackpressurePair()
         return;
       }
       case TimingStage::TerminalPartial: {
-        if (peerRdma->transport.stage !=
-                TransportStage::WaitReceiveData) {
+        const auto &responder = peerRdma->responders[1];
+        if (!responder.inMessage ||
+            peerRdma->transportStats.rxNewDataSegmentsCommitted.value() != 1) {
             panic_if(++busyPolls > 10000,
                      "PVRDMA terminal partial receive timed out");
             schedule(testEvent, curTick() + microseconds(1));
             return;
         }
-        panic_if(!peerRdma->transport.leaseHeld ||
-                     !peerRdma->transportTimerEvent.scheduled() ||
+        panic_if(responder.entries.empty() ||
+                     !responder.entries.front().leaseHeld ||
+                     !responder.idleTimer->scheduled() ||
                      peerRdma->memoryRegions.entries[1].activeReferences != 1,
                  "PVRDMA terminal receive did not hold its MR");
         if (overflow) {
@@ -5101,7 +5104,7 @@ PvrdmaTester::runTerminalBackpressurePair()
                      "PVRDMA terminal overflow LAST was rejected");
             schedule(testEvent, curTick() + microseconds(100));
         } else {
-            schedule(testEvent, peerRdma->transportTimerEvent.when() +
+            schedule(testEvent, responder.idleTimer->when() +
                 microseconds(100));
         }
         timingStage = TimingStage::TerminalBackpressured;
@@ -5116,17 +5119,22 @@ PvrdmaTester::runTerminalBackpressurePair()
         const auto &qp = peerRdma->queuePairs.entries[1];
         const auto &cq = peerRdma->completionQueues.entries[1];
         const uint32_t cq_depth = cq.cqe;
-        panic_if(!peerRdma->terminalCompletionBackpressured() ||
-                     !peerRdma->transport.leaseHeld ||
-                     peerRdma->transport.status !=
+        const auto &engine = peerRdma->cqEngines[1];
+        const auto &responder = peerRdma->responders[1];
+        panic_if(engine.stage != Pvrdma::CqEngine::Stage::Full ||
+                     engine.pending.size() != 1 ||
+                     engine.pending.front().record.status !=
                          (overflow ?
                               pvrdma::CompletionStatus::LocalLengthError :
                               pvrdma::CompletionStatus::
                                   LocalQpOperationError) ||
+                     responder.entries.empty() ||
+                     !responder.entries.front().leaseHeld ||
+                     !peerRdma->backpressureOnly() ||
+                     peerRdma->responders[1].idleTimer->scheduled() ||
                      peerRdma->memoryRegions.entries[1].activeReferences !=
                          1 ||
-                     peerRdma->completionBusy() || peerRdma->dmaPending() ||
-                     peerRdma->transportTimerEvent.scheduled() ||
+                     peerRdma->dmaPending() || peerRdma->dmaOutstanding ||
                      qp.state != pvrdma::QpState::ReadyToSend ||
                      qp.rqConsumerHead || letoh(rings.rx.consumerHead) ||
                      cq.producerTail != cq.cqe || cq.consumerHead ||
@@ -5172,11 +5180,9 @@ PvrdmaTester::runTerminalBackpressurePair()
                          peerRdma->completionQueues.entries[1].valid ||
                          peerRdma->queuePairs.entries[1].valid ||
                          peerRdma->transportActive() ||
-                         peerRdma->pendingRxPacket ||
+                         peerRdma->rxBufferedSegments ||
                          peerRdma->pendingErrorPacket ||
-                         peerRdma->transportEvent.scheduled() ||
-                         peerRdma->transportDmaEvent.scheduled() ||
-                         peerRdma->transportTimerEvent.scheduled() ||
+                         peerRdma->datapathEvent.scheduled() ||
                          letoh(reset_rings.rx.consumerHead) ||
                          letoh(reset_cq.producerTail) != cq_depth ||
                          letoh(reset_marker.workRequestId) != Marker ||
@@ -5195,11 +5201,14 @@ PvrdmaTester::runTerminalBackpressurePair()
             return;
         }
 
+        // Drain drops only the error CQE; the WQE still retires (consumer
+        // write) before the device drains.
         panic_if(peerRdma->drain() != DrainState::Draining ||
-                     peerRdma->transport.stage !=
-                         TransportStage::WriteRqConsumer ||
-                     peerRdma->transport.completionBackpressured ||
-                     !peerRdma->transport.leaseHeld ||
+                     peerRdma->cqEngines[1].stage !=
+                         Pvrdma::CqEngine::Stage::Idle ||
+                     !peerRdma->cqEngines[1].pending.empty() ||
+                     peerRdma->responders[1].entries.empty() ||
+                     !peerRdma->responders[1].entries.front().retired ||
                      peerRdma->memoryRegions.entries[1].activeReferences !=
                          1 ||
                      peerRdma->completionQueues.entries[1].producerTail !=
@@ -5233,7 +5242,6 @@ PvrdmaTester::runTerminalBackpressurePair()
                      peerRdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->transportActive() ||
                      peerRdma->completionBusy() ||
-                     peerRdma->transportTimerEvent.scheduled() ||
                      peerRdma->queueStats.rqPosted.value() != 1 ||
                      peerRdma->queueStats.rqConsumed.value() != 1 ||
                      peerRdma->queueStats.rqAvailable.value() ||
@@ -5289,7 +5297,6 @@ PvrdmaTester::testCheckpointTerminalDrainRestore()
 void
 PvrdmaTester::runSqTerminalBackpressure()
 {
-    using TransportStage = Pvrdma::TransportState::Stage;
     static constexpr uint32_t Length = 64;
     static constexpr uint64_t Marker = 0xfeedfacecafebeef;
     const bool reset = testMode == "sq-terminal-reset-no-peer";
@@ -5321,7 +5328,9 @@ PvrdmaTester::runSqTerminalBackpressure()
         return;
       }
       case TimingStage::TerminalBackpressured: {
-        if (!rdma->terminalCompletionBackpressured()) {
+        auto &engine = rdma->cqEngines[1];
+        if (engine.stage != Pvrdma::CqEngine::Stage::Full ||
+            engine.pending.size() != 1) {
             panic_if(++busyPolls > 10000,
                      "PVRDMA terminal SQ backpressure timed out");
             schedule(testEvent, curTick() + microseconds(1));
@@ -5335,17 +5344,16 @@ PvrdmaTester::runSqTerminalBackpressure()
         const auto &qp = rdma->queuePairs.entries[1];
         const auto &cq = rdma->completionQueues.entries[1];
         const uint32_t cq_depth = cq.cqe;
-        panic_if(rdma->transport.kind != pvrdma::QueueKind::Sq ||
-                     rdma->transport.stage != TransportStage::WaitSendCq ||
-                     !rdma->transport.terminalQpError ||
-                     !rdma->transport.completionBackpressured ||
-                     !rdma->transport.leaseHeld ||
-                     rdma->transport.status !=
-                         pvrdma::CompletionStatus::GeneralError ||
+        const auto &sends = rdma->requesters[1].entries;
+        auto &record = engine.pending.front().record;
+        panic_if(record.opcode != pvrdma::CompletionOpcode::Send ||
+                     sends.size() != 1 || !sends.front().failed ||
+                     !sends.front().completing || !sends.front().leaseHeld ||
+                     record.status != pvrdma::CompletionStatus::GeneralError ||
                      rdma->memoryRegions.entries[1].activeReferences != 1 ||
-                     rdma->completionBusy() || rdma->transportDmaBusy() ||
+                     !rdma->backpressureOnly() || rdma->dmaOutstanding ||
                      rdma->dmaPending() ||
-                     rdma->transportTimerEvent.scheduled() ||
+                     rdma->requesters[1].timer->scheduled() ||
                      qp.state != pvrdma::QpState::ReadyToSend ||
                      qp.sqProducerTail != 1 || qp.sqConsumerHead ||
                      letoh(rings.tx.producerTail) != 1 ||
@@ -5362,26 +5370,26 @@ PvrdmaTester::runSqTerminalBackpressure()
                      rdma->queueStats.conservationViolations.value(),
                  "PVRDMA terminal SEND did not backpressure cleanly");
 
-        rdma->transport.terminalQpError = false;
-        rdma->transport.status = pvrdma::CompletionStatus::Success;
+        // A held success CQE is neither dropped by drain nor reset.
+        record.status = pvrdma::CompletionStatus::Success;
         panic_if(rdma->drain() != DrainState::Draining ||
-                     rdma->transport.stage != TransportStage::WaitSendCq ||
-                     !rdma->transport.completionBackpressured ||
-                     !rdma->transport.leaseHeld,
+                     engine.stage != Pvrdma::CqEngine::Stage::Full ||
+                     engine.pending.size() != 1 ||
+                     !sends.front().leaseHeld,
                  "PVRDMA successful SEND CQ backpressure was drained");
         write(RegisterBarAddress + pvrdma::RegControl,
               htole(static_cast<uint32_t>(pvrdma::DeviceControl::Reset)),
               MmioFlags);
         panic_if(rdma->controlState != pvrdma::ControlState::Active ||
                      rdma->regs.error != pvrdma::CommandError ||
-                     rdma->transport.stage != TransportStage::WaitSendCq ||
-                     !rdma->transport.completionBackpressured ||
-                     !rdma->transport.leaseHeld,
+                     engine.stage != Pvrdma::CqEngine::Stage::Full ||
+                     engine.pending.size() != 1 ||
+                     !sends.front().leaseHeld,
                  "PVRDMA successful SEND CQ backpressure was reset");
         rdma->operationError.reset();
         rdma->regs.error = 0;
-        rdma->transport.terminalQpError = true;
-        rdma->transport.status = pvrdma::CompletionStatus::GeneralError;
+        engine.pending.front().record.status =
+            pvrdma::CompletionStatus::GeneralError;
 
         if (checkpoint) {
             rdma->regs.dsrAddress = DsrAddress;
@@ -5394,11 +5402,12 @@ PvrdmaTester::runSqTerminalBackpressure()
             return;
         }
         if (!reset) {
+            // Drain drops only the error CQE; the WQE still retires.
             panic_if(rdma->drain() != DrainState::Draining ||
-                         rdma->transport.stage !=
-                             TransportStage::WriteSqConsumer ||
-                         rdma->transport.completionBackpressured ||
-                         !rdma->transport.leaseHeld ||
+                         engine.stage != Pvrdma::CqEngine::Stage::Idle ||
+                         !engine.pending.empty() || sends.size() != 1 ||
+                         !sends.front().completed ||
+                         !sends.front().leaseHeld ||
                          rdma->memoryRegions.entries[1].activeReferences != 1 ||
                          rdma->queueStats.cqPublished.value() ||
                          rdma->queueStats.cqErrorPublished.value(),
@@ -5424,11 +5433,10 @@ PvrdmaTester::runSqTerminalBackpressure()
                      rdma->memoryRegions.entries[1].activeReferences ||
                      rdma->completionQueues.entries[1].valid ||
                      rdma->queuePairs.entries[1].valid ||
-                     rdma->transportActive() || rdma->pendingRxPacket ||
+                     rdma->transportActive() || rdma->rxBufferedSegments ||
                      rdma->pendingErrorPacket ||
-                     rdma->transportEvent.scheduled() ||
-                     rdma->transportDmaEvent.scheduled() ||
-                     rdma->transportTimerEvent.scheduled() ||
+                     rdma->datapathEvent.scheduled() ||
+                     rdma->requesters[1].timer->scheduled() ||
                      letoh(reset_rings.tx.consumerHead) ||
                      letoh(reset_cq.producerTail) != cq_depth ||
                      letoh(reset_marker.workRequestId) != Marker ||
@@ -5519,10 +5527,11 @@ PvrdmaTester::testCheckpointSqTerminalDrainRestore()
 void
 PvrdmaTester::runReliabilityPrecommitAbortPair()
 {
-    using CompletionStage = Pvrdma::CompletionDmaState::Stage;
-    using TransportStage = Pvrdma::TransportState::Stage;
+    using CqStage = Pvrdma::CqEngine::Stage;
+    using Syndrome = pvrdma::rocev2::Syndrome;
     using Opcode = pvrdma::rocev2::Opcode;
     static constexpr uint32_t Length = 64;
+    const std::array<uint8_t, Length> zeros{};
     const pvrdma::rocev2::MacAddress sender = {0x02, 0, 0, 0, 0, 1};
     const pvrdma::rocev2::MacAddress receiver = {0x02, 0, 0, 0, 0, 2};
     switch (timingStage) {
@@ -5548,47 +5557,48 @@ PvrdmaTester::runReliabilityPrecommitAbortPair()
             schedule(testEvent, curTick() + microseconds(1));
             return;
         }
-        if (peerRdma->transport.stage != TransportStage::WriteRqPayload ||
-            !peerRdma->transport.dmaBusy) {
+        const auto placing = [this] {
+            const auto &segments = peerRdma->responders[1].segments;
+            return segments.size() == 1 && segments.front().issued &&
+                segments.front().dmaPending;
+        };
+        if (!placing()) {
             schedule(testEvent, curTick() + microseconds(1));
             return;
         }
-        const auto dmas = peerRdma->receivePayloadDmaStarts;
+        // A duplicate of the segment being placed is not re-placed and not
+        // acknowledged before it commits.
+        const auto dmas = receivePayloadDmas(*peerRdma);
         pvrdma::rocev2::Packet duplicate;
         duplicate.opcode = Opcode::SendOnly;
         duplicate.destinationQpn = 1;
         duplicate.psn = 0x100;
-        duplicate.payload = {peerRdma->transport.payload.data(), Length};
+        duplicate.payload = {zeros.data(), Length};
         panic_if(!peerRdma->recvTransportPacket(
                      rocePacket(duplicate, sender, receiver)) ||
-                     peerRdma->transport.stage !=
-                         TransportStage::WriteRqPayload ||
-                     !peerRdma->transport.dmaBusy ||
-                     peerRdma->pendingRxPacket ||
-                     peerRdma->receivePayloadDmaStarts != dmas,
+                     !placing() || peerRdma->responders[1].control.pending ||
+                     peerRdma->rxBufferedSegments != 1 ||
+                     receivePayloadDmas(*peerRdma) != dmas,
                  "PVRDMA active-DMA duplicate was not idempotent");
         timingStage = TimingStage::ReliabilityPrecommitCqInject;
         schedule(testEvent, curTick() + microseconds(1));
         return;
       }
       case TimingStage::ReliabilityPrecommitCqInject: {
-        if (peerRdma->completionDma.stage != CompletionStage::ReadCqRing) {
+        if (peerRdma->cqEngines[1].stage != CqStage::ReadRing) {
             schedule(testEvent, curTick() + microseconds(1));
             return;
         }
-        const auto dmas = peerRdma->receivePayloadDmaStarts;
+        const auto dmas = receivePayloadDmas(*peerRdma);
         pvrdma::rocev2::Packet duplicate;
         duplicate.opcode = Opcode::SendOnly;
         duplicate.destinationQpn = 1;
         duplicate.psn = 0x100;
-        duplicate.payload = {peerRdma->transport.payload.data(), Length};
+        duplicate.payload = {zeros.data(), Length};
         panic_if(!peerRdma->recvTransportPacket(
                      rocePacket(duplicate, sender, receiver)) ||
-                     peerRdma->pendingRxPacket ||
-                     peerRdma->transport.stage !=
-                         TransportStage::WaitReceiveCq ||
-                     peerRdma->completionDma.stage !=
-                         CompletionStage::ReadCqRing,
+                     peerRdma->responders[1].control.pending ||
+                     peerRdma->cqEngines[1].stage != CqStage::ReadRing,
                  "PVRDMA accepted-segment retransmission was not absorbed");
         const uint8_t payload = 0xa5;
         pvrdma::rocev2::Packet next;
@@ -5606,20 +5616,19 @@ PvrdmaTester::runReliabilityPrecommitAbortPair()
                 malformed->data + pvrdma::rocev2::EthernetHeaderSize,
                 icrc - pvrdma::rocev2::EthernetHeaderSize));
         panic_if(!peerRdma->recvTransportPacket(std::move(malformed)) ||
-                     peerRdma->transport.stage !=
-                         TransportStage::WaitReceiveCq ||
-                     peerRdma->completionDma.stage !=
-                         CompletionStage::ReadCqRing,
+                     !peerRdma->pendingErrorPacket ||
+                     peerRdma->cqEngines[1].stage != CqStage::ReadRing,
                  "PVRDMA malformed precommit frame changed receive stage");
+        // The next SEND has no posted RQ WQE: RNR, without touching the
+        // receive completion in flight.
         panic_if(!peerRdma->recvTransportPacket(
                      rocePacket(next, sender, receiver)) ||
-                     !peerRdma->pendingRxPacket ||
-                     peerRdma->transport.stage !=
-                         TransportStage::WaitReceiveCq ||
-                     peerRdma->completionDma.stage !=
-                         CompletionStage::ReadCqRing ||
-                     peerRdma->receivePayloadDmaStarts != dmas,
-                 "PVRDMA next PSN was not deferred behind receive CQ");
+                     !peerRdma->responders[1].control.pending ||
+                     peerRdma->responders[1].control.syndrome !=
+                         Syndrome::Rnr ||
+                     peerRdma->cqEngines[1].stage != CqStage::ReadRing ||
+                     receivePayloadDmas(*peerRdma) != dmas,
+                 "PVRDMA next PSN disturbed the receive completion");
         timingStage = TimingStage::ReliabilityPrecommitVerify;
         schedule(testEvent, curTick() + microseconds(200));
         return;
@@ -5631,8 +5640,8 @@ PvrdmaTester::runReliabilityPrecommitAbortPair()
                      letoh(cqe.workRequestId) != 0x9000 ||
                      letoh(cqe.status) || letoh(cqe.byteLength) != Length ||
                      letoh(cqe.sourceQp) != 1 ||
-                     peerRdma->receivePayloadDmaStarts != 1 ||
-                     peerRdma->pendingRxPacket ||
+                     receivePayloadDmas(*peerRdma) != 1 ||
+                     peerRdma->rxBufferedSegments ||
                      peerRdma->pendingErrorPacket ||
                      peerRdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->transportActive() ||
@@ -5668,10 +5677,10 @@ PvrdmaTester::runReliabilityCommitPair()
         const auto &qp = peerRdma->queuePairs.entries[1];
         panic_if(qp.rqConsumerHead != 1 ||
                      peerRdma->completionQueues.entries[1].producerTail != 1 ||
-                     letoh(cqe.byteLength) != Length || !qp.finalReplay.valid ||
+                     letoh(cqe.byteLength) != Length ||
+                     !peerRdma->responders[1].hasAckable ||
                      qp.responderMsn != 1 ||
-                     qp.finalReplay.completedMsn != 1 ||
-                     peerRdma->receivePayloadDmaStarts != 1 ||
+                     receivePayloadDmas(*peerRdma) != 1 ||
                      rdma->transportActive() || peerRdma->transportActive(),
                  "PVRDMA committed duplicate was not singular");
         inform("PVRDMA committed receive reliability test passed");
@@ -5697,12 +5706,14 @@ PvrdmaTester::runReliabilityCommitBoundaryPair()
         schedule(testEvent, curTick() + microseconds(1000));
         return;
       case TimingStage::ReliabilityBoundaryVerify: {
-        const auto &replay = peerRdma->queuePairs.entries[1].finalReplay;
+        // The committed SEND is the cumulative ACK point that duplicates of
+        // its final segment are re-acknowledged with.
+        const auto &qp = peerRdma->queuePairs.entries[1];
+        const auto &responder = peerRdma->responders[1];
         const auto cqe = read<pvrdma::CompletionQueueElement>(PairReceiverCqe);
-        panic_if(!replay.valid || replay.finalOpcode !=
-                         pvrdma::rocev2::Opcode::SendOnly ||
-                     replay.finalSegmentLength != Length ||
-                     replay.completedMsn != 1 ||
+        panic_if(qp.responderMsn != 1 || !responder.hasAckable ||
+                     pvrdma::advancePsn(responder.ackablePsn) !=
+                         qp.attributes.receivePsn ||
                      letoh(cqe.byteLength) != Length ||
                      rdma->transportActive() || peerRdma->transportActive(),
                  "PVRDMA receive commit boundary mismatch");
@@ -5723,6 +5734,21 @@ PvrdmaTester::testInboundFrames()
     const MacAddress sender = {0x02, 0, 0, 0, 0, 1};
     const MacAddress receiver = {0x02, 0, 0, 0, 0, 2};
     std::array<uint8_t, pvrdma::FixedMtu> payload{};
+    // Sequence and request NAKs are the responder's per-QP control frame
+    // (one per sequence error until the expected PSN arrives); take it and
+    // re-arm the next probe.
+    const auto take_control = [&](Syndrome syndrome, const char *message) {
+        auto &responder = peerRdma->responders[1];
+        panic_if(!responder.control.pending ||
+                     responder.control.syndrome != syndrome, "%s", message);
+        const auto packet = peerRdma->encodeControl(1);
+        responder.control.pending = false;
+        responder.nakSent = false;
+        const auto decoded = decode({packet->data, packet->bufLength},
+                                    packet->length);
+        panic_if(!decoded, "%s", message);
+        return decoded;
+    };
 
     pvrdma::rocev2::Packet unknown;
     unknown.opcode = Opcode::SendOnly;
@@ -5750,14 +5776,14 @@ PvrdmaTester::testInboundFrames()
                   MinUdpSourcePort - 1);
     fix_icrc(below_range);
     panic_if(!peerRdma->recvTransportPacket(std::move(below_range)) ||
-                 peerRdma->pendingErrorPacket || peerRdma->pendingRxPacket,
+                 peerRdma->pendingErrorPacket,
              "PVRDMA accepted a below-range RoCEv2 source port");
 
     auto unrelated_udp = rocePacket(route_probe, sender, receiver);
     detail::put16(unrelated_udp->data, UdpDestinationPortOffset, 1234);
     fix_icrc(unrelated_udp);
     panic_if(!peerRdma->recvTransportPacket(std::move(unrelated_udp)) ||
-                 peerRdma->pendingErrorPacket || peerRdma->pendingRxPacket,
+                 peerRdma->pendingErrorPacket,
              "PVRDMA answered unrelated IPv6/UDP traffic");
 
     auto &route_qp = peerRdma->queuePairs.entries[1];
@@ -5780,8 +5806,7 @@ PvrdmaTester::testInboundFrames()
         frame.destinationGid = local;
         panic_if(!peerRdma->recvTransportPacket(
                      rocePacket(frame, sender, receiver)) ||
-                     peerRdma->pendingErrorPacket ||
-                     peerRdma->pendingRxPacket,
+                     peerRdma->pendingErrorPacket,
                  message);
     };
     reject_mapped_route(mapped, testGid(sender),
@@ -5798,13 +5823,8 @@ PvrdmaTester::testInboundFrames()
         panic_if(!peerRdma->recvTransportPacket(
                      rocePacket(frame, sender, receiver)),
                  "PVRDMA malformed RoCE frame was not consumed");
-        peerRdma->startInbound();
-        panic_if(!peerRdma->pendingErrorPacket,
-                 "PVRDMA malformed RoCE frame did not produce NAK");
-        const auto decoded = decode(
-            {peerRdma->pendingErrorPacket->data,
-             peerRdma->pendingErrorPacket->bufLength},
-            peerRdma->pendingErrorPacket->length);
+        const auto decoded = take_control(syndrome,
+            "PVRDMA malformed RoCE frame did not produce NAK");
         const auto &route = peerRdma->queuePairs.entries[
             1].attributes.addressHandle.globalRoute;
         panic_if(!decoded || decoded.packet.opcode != Opcode::Acknowledge ||
@@ -5819,7 +5839,6 @@ PvrdmaTester::testInboundFrames()
                      decoded.packet.sourcePort != udpSourcePort(
                          route.flowLabel, 1, 1),
                  "PVRDMA malformed RoCE NAK route mismatch");
-        peerRdma->pendingErrorPacket.reset();
     };
 
     pvrdma::rocev2::Packet future;
@@ -5831,40 +5850,23 @@ PvrdmaTester::testInboundFrames()
     detail::put16(alternate_port->data, UdpSourcePortOffset,
                   MinUdpSourcePort);
     fix_icrc(alternate_port);
-    panic_if(!peerRdma->recvTransportPacket(std::move(alternate_port)) ||
-                 !peerRdma->pendingRxPacket,
+    panic_if(!peerRdma->recvTransportPacket(std::move(alternate_port)),
              "PVRDMA rejected a valid alternate RoCEv2 source port");
-    peerRdma->startInbound();
-    panic_if(!peerRdma->pendingErrorPacket,
-             "PVRDMA alternate source port bypassed PSN handling");
-    const auto alternate_nak = decode(
-        {peerRdma->pendingErrorPacket->data,
-         peerRdma->pendingErrorPacket->bufLength},
-        peerRdma->pendingErrorPacket->length);
-    panic_if(!alternate_nak ||
-                 alternate_nak.packet.syndrome != Syndrome::SequenceNak,
-             "PVRDMA alternate source port produced the wrong PSN result");
-    peerRdma->pendingErrorPacket.reset();
+    take_control(Syndrome::SequenceNak,
+                 "PVRDMA alternate source port bypassed PSN handling");
 
     const MacAddress last_hop = {0x02, 0, 0, 0, 0, 3};
     auto routed = future;
     routed.sourceGid = testGid(sender);
     routed.destinationGid = testGid(receiver);
     panic_if(!peerRdma->recvTransportPacket(
-                 rocePacket(routed, last_hop, receiver)) ||
-                 !peerRdma->pendingRxPacket,
+                 rocePacket(routed, last_hop, receiver)),
              "PVRDMA rejected a routed frame from a last-hop MAC");
-    peerRdma->startInbound();
-    const auto routed_nak = peerRdma->pendingErrorPacket ? decode(
-        {peerRdma->pendingErrorPacket->data,
-         peerRdma->pendingErrorPacket->bufLength},
-        peerRdma->pendingErrorPacket->length) : DecodeResult{};
-    panic_if(!routed_nak ||
-                 routed_nak.packet.syndrome != Syndrome::SequenceNak ||
-                 routed_nak.packet.destinationMac != sender ||
+    const auto routed_nak = take_control(Syndrome::SequenceNak,
+        "PVRDMA routed frame bypassed PSN handling");
+    panic_if(routed_nak.packet.destinationMac != sender ||
                  routed_nak.packet.destinationMac == last_hop,
              "PVRDMA routed response did not use the configured AV MAC");
-    peerRdma->pendingErrorPacket.reset();
 
     pvrdma::rocev2::Packet continuation;
     continuation.opcode = Opcode::SendMiddle;
@@ -5877,7 +5879,7 @@ PvrdmaTester::testInboundFrames()
     stale_icrc->data[pvrdma::rocev2::BthOffset] =
         static_cast<uint8_t>(Opcode::SendFirst);
     panic_if(!peerRdma->recvTransportPacket(std::move(stale_icrc)) ||
-                 peerRdma->pendingErrorPacket || peerRdma->pendingRxPacket,
+                 peerRdma->pendingErrorPacket,
              "PVRDMA answered malformed frame with a stale ICRC");
 
     auto malformed = rocePacket(future, sender, receiver);
@@ -5948,7 +5950,8 @@ PvrdmaTester::runPair()
                      peerRdma->queueStats.rqPosted.value() != 3 ||
                      peerRdma->queueStats.doorbellWritesRejected.value(),
                  "PVRDMA INIT RQ/ immediate RTR command did not complete");
-        peerRdma->transportPaused = true;
+        // A paused receiver buffers inbound DATA without placing it.
+        peerRdma->datapathPaused = true;
         pvrdma::RingState sender_rings{};
         sender_rings.tx.producerTail = htole(uint32_t{3});
         write(PairSenderQp, sender_rings);
@@ -5960,7 +5963,7 @@ PvrdmaTester::runPair()
         return;
       }
       case TimingStage::PairPollSq:
-        if (rdma->transportActive() && peerRdma->pendingRxPacket) {
+        if (rdma->transportActive() && peerRdma->rxBufferedSegments) {
             panic_if(busyPolls < 2,
                      "PVRDMA SQ advanced without repeated empty CQ polls");
             timingStage = TimingStage::PairMacWrite;
@@ -5978,7 +5981,7 @@ PvrdmaTester::runPair()
         schedule(testEvent, curTick() + sim_clock::as_int::ns);
         return;
       case TimingStage::PairMacWrite: {
-        panic_if(!rdma->transportActive() || !peerRdma->pendingRxPacket,
+        panic_if(!rdma->transportActive() || !peerRdma->rxBufferedSegments,
                  "PVRDMA pair DATA was not active for MAC-write test");
         const auto low = read<uint32_t>(
             RegisterBarAddress + pvrdma::RegMacLow, MmioFlags);
@@ -5995,8 +5998,8 @@ PvrdmaTester::runPair()
                      read<uint32_t>(RegisterBarAddress + pvrdma::RegError,
                                     MmioFlags) != pvrdma::CommandError,
                  "PVRDMA active MAC write was not rejected unchanged");
-        peerRdma->transportPaused = false;
-        peerRdma->scheduleTransport();
+        peerRdma->datapathPaused = false;
+        peerRdma->markQp(1);
         busyPolls = 0;
         sawCqPublishPollRace = false;
         timingStage = TimingStage::PairPollInbound;
@@ -6006,18 +6009,17 @@ PvrdmaTester::runPair()
       case TimingStage::PairPollInbound: {
         if (peerRdma->completionQueues.entries[1].producerTail !=
                 peerRdma->completionQueues.entries[1].consumerHead) {
-            panic_if(busyPolls < 2 ||
-                         (!system->isAtomicMode() &&
-                          !sawCqPublishPollRace),
+            // Atomic DMAs complete within one tick of the unpause, so only
+            // timing mode can interleave empty polls with the publication.
+            panic_if(!system->isAtomicMode() &&
+                         (busyPolls < 2 || !sawCqPublishPollRace),
                      "PVRDMA inbound empty-poll race was not exercised");
             timingStage = TimingStage::PairVerify;
             schedule(testEvent, curTick() + linkWait(microseconds(1000), 3));
             return;
         }
-        const bool publish_in_flight =
-            peerRdma->completionDma.stage ==
-                Pvrdma::CompletionDmaState::Stage::PublishCqProducer &&
-            peerRdma->completionDma.record.cqHandle == 1;
+        const bool publish_in_flight = peerRdma->cqEngines[1].stage ==
+            Pvrdma::CqEngine::Stage::Publish;
         write(PeerUarBarAddress + pvrdma::UarPageSize +
                   pvrdma::CqDoorbellOffset,
               htole(pvrdma::CqPollAction | 1), MmioFlags);
@@ -6049,7 +6051,7 @@ PvrdmaTester::runPair()
             PairSenderCqe + pvrdma::CqeSize);
         inform("PVRDMA_PAIR_STATE sq=%u rq=%u tx_cq=%u rx_cq=%u "
                "send_psn=%u recv_psn=%u sq_posted=%llu sq_consumed=%llu "
-               "stage=%u loading=%u fetch=%u wqes=%u qp_state=%u "
+               "open=%u fetch=%u wqes=%u qp_state=%u "
                "send0_status=%u send1_status=%u",
                letoh(sender_ring.tx.consumerHead),
                letoh(receiver_ring.rx.consumerHead),
@@ -6058,17 +6060,10 @@ PvrdmaTester::runPair()
                peerRdma->queuePairs.entries[1].attributes.receivePsn,
                rdma->queueStats.sqPosted.value(),
                rdma->queueStats.sqConsumed.value(),
-               static_cast<unsigned>(rdma->transport.stage),
-               rdma->transport.sendLoading, rdma->sqFetchHead[1],
-               rdma->sendWqes.size(),
+               rdma->requesters[1].open, rdma->requesters[1].fetchHead,
+               (unsigned)rdma->requesters[1].entries.size(),
                static_cast<unsigned>(rdma->queuePairs.entries[1].state),
                letoh(send0.status), letoh(send1.status));
-        for (const auto &send : rdma->sendWqes)
-            inform("PVRDMA_PAIR_WQE consumer=%u length=%u segments=%u "
-                   "sent=%u acked=%u lease=%u status=%u terminal=%u",
-                   send.consumer, send.wqe.length, send.segmentCount,
-                   send.sentSegments, send.ackedSegments, send.leaseHeld,
-                   static_cast<unsigned>(send.status), send.terminalQpError);
         panic_if(letoh(sender_ring.tx.consumerHead) != 3 ||
                      letoh(receiver_ring.rx.consumerHead) != 3 ||
                      letoh(sender_cq.producerTail) != 2 ||
@@ -6316,22 +6311,20 @@ PvrdmaTester::runPair()
         const auto receiver_ring = read<pvrdma::RingState>(PairReceiverQp);
         const auto receiver_cq = read<pvrdma::Ring>(PairReceiverCq +
             offsetof(pvrdma::RingState, rx));
-        // The pipelined sender waits in its WQE window, not WaitResponse.
-        const bool awaiting_ack = rdma->transportWindowSegments == 1 ?
-            rdma->transport.stage ==
-                Pvrdma::TransportState::Stage::WaitResponse :
-            rdma->sendWqes.size() == 1 &&
-                rdma->sendWqes.front().leaseHeld &&
-                rdma->sendWqes.front().segmentCount == 1 &&
-                rdma->sendWqes.front().sentSegments == 1 &&
-                rdma->sendWqes.front().ackedSegments == 0;
+        // The sender waits for the ACK that follows the receive CQE; the
+        // receiver's CQ writer holds that CQE until the ring is valid.
+        const auto &sends = rdma->requesters[1].entries;
+        const bool awaiting_ack = sends.size() == 1 &&
+            sends.front().leaseHeld && sends.front().segmentCount == 1 &&
+            sends.front().sentSegments == 1 &&
+            sends.front().ackedSegments == 0;
         panic_if(letoh(sender_ring.tx.consumerHead) != 6 ||
                      letoh(receiver_ring.rx.consumerHead) != 5 ||
                      letoh(receiver_cq.producerTail) != 5 ||
-                     !rdma->transport.active() || !awaiting_ack ||
-                     !peerRdma->transport.completionBackpressured ||
-                     peerRdma->transport.stage !=
-                         Pvrdma::TransportState::Stage::WaitReceiveCq,
+                     !rdma->transportActive() || !awaiting_ack ||
+                     peerRdma->cqEngines[1].stage !=
+                         Pvrdma::CqEngine::Stage::Full ||
+                     peerRdma->cqEngines[1].pending.size() != 1,
                  "PVRDMA malformed CQ did not retain transport safely");
         pvrdma::Ring fixed_cq{};
         fixed_cq.producerTail = htole(uint32_t{5});

@@ -3,6 +3,7 @@
 #ifndef __TEST_OBJECTS_PVRDMA_TESTER_HH__
 #define __TEST_OBJECTS_PVRDMA_TESTER_HH__
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -191,6 +192,8 @@ class PvrdmaTester : public Platform
     std::vector<uint64_t> faultReceived[2];
     size_t reliabilityCase = 0;
     uint64_t reliabilityRxDmasBefore = 0;
+    std::map<const Pvrdma *, uint64_t> payloadWriteBase;
+    uint64_t receivePayloadDmas(const Pvrdma &device) const;
     uint32_t busyPolls = 0;
     Tick pipelineStart = 0;
     Tick transportStatsResetTick = 0;
