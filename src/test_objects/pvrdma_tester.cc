@@ -3651,18 +3651,17 @@ PvrdmaTester::runTransportReviewInterleaving()
         }
         // Per-QP equivalents of the old single-flight review points: the
         // second WQE's payload read in flight, the first WQE's CQE being
-        // written, or its SQ consumer write in flight.
+        // written (after its consumer write), or that consumer write.
         const bool reached = loading ?
             (sends.size() == 2 &&
              rdma->memoryRegions.entries[1].activeReferences == 2 &&
              sends.front().sentSegments == 1 && sends.back().loaded &&
              sends.back().dmaInFlight) :
             cq_retirement ?
-            (sends.size() == 2 &&
-             rdma->memoryRegions.entries[1].activeReferences == 2 &&
-             sends.front().completing && rdma->completionBusy() &&
-             sends.front().ackedSegments == 1 &&
-             sends.back().sentSegments == 1) :
+            (sends.size() == 1 && !requester.consumer.busy &&
+             rdma->memoryRegions.entries[1].activeReferences == 1 &&
+             rdma->cqEngines[1].stage != Pvrdma::CqEngine::Stage::Idle &&
+             sends.front().sentSegments == 1) :
             (sends.size() == 1 && requester.consumer.busy &&
              rdma->memoryRegions.entries[1].activeReferences == 1 &&
              sends.front().sentSegments == 1);
@@ -3691,15 +3690,15 @@ PvrdmaTester::runTransportReviewInterleaving()
       {
         const auto &requester = rdma->requesters[1];
         const auto &sends = requester.entries;
-        const bool consumer = !loading && !cq_retirement;
-        panic_if(future && sends.size() != (consumer ? 1 : 2),
+        // Past the load stage the first WQE has already retired.
+        const bool retired = !loading;
+        panic_if(future && sends.size() != (retired ? 1 : 2),
                  "PVRDMA future Sequence NAK discarded an unretired WQE");
         panic_if((loading ? !sends.back().dmaInFlight :
-                  cq_retirement ? !rdma->completionBusy() ||
-                                  !sends.front().completing :
+                  cq_retirement ? !rdma->completionBusy() :
                                   !requester.consumer.busy) ||
                      rdma->memoryRegions.entries[1].activeReferences !=
-                         (consumer ? 1 : 2),
+                         (retired ? 1 : 2),
                  "PVRDMA response replaced active DMA/retirement ownership");
         // A NAK at the loading WQE fails it and discards the WQE behind it.
         panic_if((syndrome == Syndrome::SequenceNak && !future &&
@@ -3707,8 +3706,7 @@ PvrdmaTester::runTransportReviewInterleaving()
                      (syndrome == Syndrome::Rnr &&
                       (!requester.rnrWait || !requester.timer->scheduled())) ||
                      (terminal &&
-                      (!requester.failed || !sends[loading ? 0 :
-                                                  consumer ? 0 : 1].failed ||
+                      (!requester.failed || !sends.front().failed ||
                        (loading && !sends.back().discard))),
                  "PVRDMA review response did not retain send-side state");
         timingStage = TimingStage::ReviewVerify;
@@ -4451,6 +4449,16 @@ PvrdmaTester::runReliabilityTimeoutZeroPair()
                  "PVRDMA timeout=0 armed or terminated under loss");
         reliabilityCase = 1;
         postReliabilitySend(64);
+        timingStage = TimingStage::ReliabilityTimeoutZeroInject;
+        schedule(testEvent, curTick() + microseconds(10));
+        return;
+      }
+      case TimingStage::ReliabilityTimeoutZeroInject: {
+        auto &qp = rdma->queuePairs.entries[1];
+        // The NAK must follow the device's observation of the second SEND,
+        // or the QP would already be in Error when its doorbell is read.
+        panic_if(qp.sqProducerTail != 2,
+                 "PVRDMA timeout=0 second SEND was not observed");
         // Inject the wire error through both implementations' response path,
         // rather than calling the reference sender's private failSend helper.
         pvrdma::rocev2::Packet error;
@@ -4867,15 +4875,15 @@ PvrdmaTester::runReliabilityCqPair()
                          Pvrdma::CqEngine::Stage::Full ||
                      peerRdma->cqEngines[1].pending.size() != 1 ||
                      rdma->queuePairs.entries[1].sqConsumerHead != 0 ||
-                     peerRdma->queuePairs.entries[1].rqConsumerHead != 0 ||
+                     // The receive WQE retired before its held CQE.
+                     peerRdma->queuePairs.entries[1].rqConsumerHead != 1 ||
                      rdma->completionQueues.entries[1].producerTail != 0 ||
                      peerRdma->completionQueues.entries[1].producerTail != 0 ||
                      rdma->queuePairs.entries[1].attributes.sendPsn != 0x101 ||
                      peerRdma->queuePairs.entries[1].attributes.receivePsn !=
                          0x102 ||
                      rdma->memoryRegions.entries[1].activeReferences != 1 ||
-                     peerRdma->memoryRegions.entries[1].activeReferences !=
-                         1 ||
+                     peerRdma->memoryRegions.entries[1].activeReferences ||
                      drain_state != DrainState::Draining,
                  "PVRDMA duplicate final was not held behind receive CQ");
         write(PairReceiverCq + offsetof(pvrdma::RingState, rx),
@@ -5128,20 +5136,19 @@ PvrdmaTester::runTerminalBackpressurePair()
                               pvrdma::CompletionStatus::LocalLengthError :
                               pvrdma::CompletionStatus::
                                   LocalQpOperationError) ||
-                     responder.entries.empty() ||
-                     !responder.entries.front().leaseHeld ||
+                     !responder.entries.empty() ||
                      !peerRdma->backpressureOnly() ||
                      peerRdma->responders[1].idleTimer->scheduled() ||
-                     peerRdma->memoryRegions.entries[1].activeReferences !=
-                         1 ||
+                     peerRdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->dmaPending() || peerRdma->dmaOutstanding ||
-                     qp.state != pvrdma::QpState::ReadyToSend ||
-                     qp.rqConsumerHead || letoh(rings.rx.consumerHead) ||
+                     qp.state != pvrdma::QpState::Error ||
+                     qp.rqConsumerHead != 1 ||
+                     letoh(rings.rx.consumerHead) != 1 ||
                      cq.producerTail != cq.cqe || cq.consumerHead ||
                      letoh(cq_ring.producerTail) != cq.cqe ||
                      letoh(cq_ring.consumerHead) ||
                      letoh(marker.workRequestId) != Marker ||
-                     peerRdma->queueStats.rqConsumed.value() ||
+                     peerRdma->queueStats.rqConsumed.value() != 1 ||
                      peerRdma->queueStats.cqPublished.value() ||
                      peerRdma->queueStats.cqErrorPublished.value() ||
                      peerRdma->queueStats.cqPublicationBackpressured.value() !=
@@ -5183,12 +5190,12 @@ PvrdmaTester::runTerminalBackpressurePair()
                          peerRdma->rxBufferedSegments ||
                          peerRdma->pendingErrorPacket ||
                          peerRdma->datapathEvent.scheduled() ||
-                         letoh(reset_rings.rx.consumerHead) ||
+                         letoh(reset_rings.rx.consumerHead) != 1 ||
                          letoh(reset_cq.producerTail) != cq_depth ||
                          letoh(reset_marker.workRequestId) != Marker ||
                          peerRdma->queueStats.rqAvailable.value() ||
                          peerRdma->queueStats.cqOutstanding.value() ||
-                         peerRdma->queueStats.rqResetDiscarded.value() != 1 ||
+                         peerRdma->queueStats.rqResetDiscarded.value() ||
                          peerRdma->queueStats.cqResetDiscarded.value() !=
                              cq_depth ||
                          peerRdma->queueStats.cqPublished.value() ||
@@ -5201,16 +5208,15 @@ PvrdmaTester::runTerminalBackpressurePair()
             return;
         }
 
-        // Drain drops only the error CQE; the WQE still retires (consumer
-        // write) before the device drains.
-        panic_if(peerRdma->drain() != DrainState::Draining ||
+        // Drain drops only the error CQE; the WQE retired before it.
+        const auto drained = peerRdma->drain();
+        panic_if((drained != DrainState::Drained &&
+                  drained != DrainState::Draining) ||
                      peerRdma->cqEngines[1].stage !=
                          Pvrdma::CqEngine::Stage::Idle ||
                      !peerRdma->cqEngines[1].pending.empty() ||
-                     peerRdma->responders[1].entries.empty() ||
-                     !peerRdma->responders[1].entries.front().retired ||
-                     peerRdma->memoryRegions.entries[1].activeReferences !=
-                         1 ||
+                     !peerRdma->responders[1].entries.empty() ||
+                     peerRdma->memoryRegions.entries[1].activeReferences ||
                      peerRdma->completionQueues.entries[1].producerTail !=
                          cq.cqe ||
                      peerRdma->queueStats.cqPublished.value() ||
@@ -5346,24 +5352,25 @@ PvrdmaTester::runSqTerminalBackpressure()
         const uint32_t cq_depth = cq.cqe;
         const auto &sends = rdma->requesters[1].entries;
         auto &record = engine.pending.front().record;
+        // The failed WQE retired (consumer advanced, QP in Error) before
+        // its error CQE, which the full CQ holds.
         panic_if(record.opcode != pvrdma::CompletionOpcode::Send ||
-                     sends.size() != 1 || !sends.front().failed ||
-                     !sends.front().completing || !sends.front().leaseHeld ||
+                     !sends.empty() ||
                      record.status != pvrdma::CompletionStatus::GeneralError ||
-                     rdma->memoryRegions.entries[1].activeReferences != 1 ||
+                     rdma->memoryRegions.entries[1].activeReferences ||
                      !rdma->backpressureOnly() || rdma->dmaOutstanding ||
                      rdma->dmaPending() ||
                      rdma->requesters[1].timer->scheduled() ||
-                     qp.state != pvrdma::QpState::ReadyToSend ||
-                     qp.sqProducerTail != 1 || qp.sqConsumerHead ||
+                     qp.state != pvrdma::QpState::Error ||
+                     qp.sqProducerTail != 1 || qp.sqConsumerHead != 1 ||
                      letoh(rings.tx.producerTail) != 1 ||
-                     letoh(rings.tx.consumerHead) ||
+                     letoh(rings.tx.consumerHead) != 1 ||
                      cq.producerTail != cq.cqe || cq.consumerHead ||
                      letoh(cq_ring.producerTail) != cq.cqe ||
                      letoh(cq_ring.consumerHead) ||
                      letoh(marker.workRequestId) != Marker ||
                      rdma->queueStats.sqPosted.value() != 1 ||
-                     rdma->queueStats.sqConsumed.value() ||
+                     rdma->queueStats.sqConsumed.value() != 1 ||
                      rdma->queueStats.cqPublished.value() ||
                      rdma->queueStats.cqErrorPublished.value() ||
                      rdma->queueStats.cqPublicationBackpressured.value() != 1 ||
@@ -5374,8 +5381,7 @@ PvrdmaTester::runSqTerminalBackpressure()
         record.status = pvrdma::CompletionStatus::Success;
         panic_if(rdma->drain() != DrainState::Draining ||
                      engine.stage != Pvrdma::CqEngine::Stage::Full ||
-                     engine.pending.size() != 1 ||
-                     !sends.front().leaseHeld,
+                     engine.pending.size() != 1,
                  "PVRDMA successful SEND CQ backpressure was drained");
         write(RegisterBarAddress + pvrdma::RegControl,
               htole(static_cast<uint32_t>(pvrdma::DeviceControl::Reset)),
@@ -5383,8 +5389,7 @@ PvrdmaTester::runSqTerminalBackpressure()
         panic_if(rdma->controlState != pvrdma::ControlState::Active ||
                      rdma->regs.error != pvrdma::CommandError ||
                      engine.stage != Pvrdma::CqEngine::Stage::Full ||
-                     engine.pending.size() != 1 ||
-                     !sends.front().leaseHeld,
+                     engine.pending.size() != 1,
                  "PVRDMA successful SEND CQ backpressure was reset");
         rdma->operationError.reset();
         rdma->regs.error = 0;
@@ -5402,13 +5407,13 @@ PvrdmaTester::runSqTerminalBackpressure()
             return;
         }
         if (!reset) {
-            // Drain drops only the error CQE; the WQE still retires.
-            panic_if(rdma->drain() != DrainState::Draining ||
+            // Drain drops only the error CQE; the WQE retired before it.
+            const auto drained = rdma->drain();
+            panic_if((drained != DrainState::Drained &&
+                      drained != DrainState::Draining) ||
                          engine.stage != Pvrdma::CqEngine::Stage::Idle ||
-                         !engine.pending.empty() || sends.size() != 1 ||
-                         !sends.front().completed ||
-                         !sends.front().leaseHeld ||
-                         rdma->memoryRegions.entries[1].activeReferences != 1 ||
+                         !engine.pending.empty() || !sends.empty() ||
+                         rdma->memoryRegions.entries[1].activeReferences ||
                          rdma->queueStats.cqPublished.value() ||
                          rdma->queueStats.cqErrorPublished.value(),
                      "PVRDMA terminal SEND drain did not abandon only CQE");
@@ -5437,12 +5442,12 @@ PvrdmaTester::runSqTerminalBackpressure()
                      rdma->pendingErrorPacket ||
                      rdma->datapathEvent.scheduled() ||
                      rdma->requesters[1].timer->scheduled() ||
-                     letoh(reset_rings.tx.consumerHead) ||
+                     letoh(reset_rings.tx.consumerHead) != 1 ||
                      letoh(reset_cq.producerTail) != cq_depth ||
                      letoh(reset_marker.workRequestId) != Marker ||
                      rdma->queueStats.sqOutstanding.value() ||
                      rdma->queueStats.cqOutstanding.value() ||
-                     rdma->queueStats.sqResetDiscarded.value() != 1 ||
+                     rdma->queueStats.sqResetDiscarded.value() ||
                      rdma->queueStats.cqResetDiscarded.value() != cq_depth ||
                      rdma->queueStats.cqPublished.value() ||
                      rdma->queueStats.cqErrorPublished.value() ||
@@ -6319,7 +6324,8 @@ PvrdmaTester::runPair()
             sends.front().sentSegments == 1 &&
             sends.front().ackedSegments == 0;
         panic_if(letoh(sender_ring.tx.consumerHead) != 6 ||
-                     letoh(receiver_ring.rx.consumerHead) != 5 ||
+                     // The receive WQE retired (consumer written) before its CQE.
+                     letoh(receiver_ring.rx.consumerHead) != 6 ||
                      letoh(receiver_cq.producerTail) != 5 ||
                      !rdma->transportActive() || !awaiting_ack ||
                      peerRdma->cqEngines[1].stage !=

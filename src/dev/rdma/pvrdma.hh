@@ -2853,8 +2853,6 @@ class Pvrdma : public PciDevice
         pvrdma::CompletionStatus status = pvrdma::CompletionStatus::Success;
         bool failed = false;
         bool discard = false;
-        bool completing = false;
-        bool completed = false;
     };
 
     struct Route
@@ -2870,6 +2868,16 @@ class Pvrdma : public PciDevice
         uint8_t hopLimit = 0xff;
     };
 
+    struct CqWork
+    {
+        pvrdma::CompletionRecord record{};
+        std::function<void()> done;
+    };
+
+    // The provider reuses a WQE slot once the device-written consumer head
+    // passes it, and the guest reuses it as soon as it sees the CQE, so a
+    // retired WQE's CQE is submitted only after the consumer write that
+    // covers it has completed.
     struct ConsumerPublish
     {
         uint32_t target = 0;
@@ -2877,6 +2885,8 @@ class Pvrdma : public PciDevice
         uint32_t valueLe = 0;
         bool pending = false;
         bool busy = false;
+        std::vector<CqWork> records;
+        std::vector<CqWork> inFlightRecords;
     };
 
     struct Requester
@@ -2915,8 +2925,6 @@ class Pvrdma : public PciDevice
         bool assigned = false;
         bool leaseHeld = false;
         bool lastArrived = false;
-        bool completing = false;
-        bool retired = false;
         bool failed = false;
         uint32_t length = 0;
         uint32_t pendingSegments = 0;
@@ -2958,6 +2966,8 @@ class Pvrdma : public PciDevice
         std::deque<RecvEntry> entries;  // slots [retire .. fetchHead)
         std::deque<RecvSegment> segments;
         uint64_t nextSeq = 0;
+        // Messages below this sequence have their CQE published.
+        uint64_t completedSeq = 0;
         uint32_t fetchHead = 0;
         uint32_t assignHead = 0;
         uint32_t fetchesInFlight = 0;
@@ -2980,11 +2990,6 @@ class Pvrdma : public PciDevice
 
     // CQ writer, one per CQ handle: batches queued records into one ring
     // read, contiguous CQE writes, then one producer publication.
-    struct CqWork
-    {
-        pvrdma::CompletionRecord record{};
-        std::function<void()> done;
-    };
     struct CqEngine
     {
         enum class Stage : uint8_t

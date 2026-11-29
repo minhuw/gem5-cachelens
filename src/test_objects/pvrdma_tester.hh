@@ -137,6 +137,7 @@ class PvrdmaTester : public Platform
         ReliabilityRnrPostRq,
         ReliabilityDeadlineRelease,
         ReliabilityTimeoutZeroObserve,
+        ReliabilityTimeoutZeroInject,
         ReliabilityTimeoutZeroVerify,
         ReliabilityInvalidInject,
         ReliabilityInvalidVerify,

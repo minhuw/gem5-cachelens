@@ -2025,9 +2025,8 @@ Pvrdma::retireSends(uint32_t handle)
         }
         rq.entries.pop_back();
     }
-    for (auto &entry : rq.entries) {
-        if (entry.completing || entry.completed)
-            continue;
+    while (!rq.entries.empty()) {
+        auto &entry = rq.entries.front();
         if (entry.discard)
             break;
         if (entry.failed) {
@@ -2037,34 +2036,21 @@ Pvrdma::retireSends(uint32_t handle)
                    entry.ackedSegments < entry.segmentCount) {
             break;
         }
-        if (!entry.failed && !entry.wqe.signaled) {
-            entry.completed = true;
-            continue;
-        }
-        entry.completing = true;
-        pvrdma::CompletionRecord record;
-        record.cqHandle = rq.cqHandle;
-        record.qpHandle = handle;
-        record.cqGeneration = rq.cqGeneration;
-        record.qpGeneration = qp.generation;
-        record.workRequestId = entry.wqe.workRequestId;
-        record.opcode = pvrdma::CompletionOpcode::Send;
-        record.status = entry.status;
-        const uint32_t consumer = entry.consumer;
-        submitCompletion(record, [this, handle, consumer] {
-            auto &done = *sendEntryAt(requesters[handle], consumer);
-            done.completing = false;
-            done.completed = true;
-            markQp(handle);
-        });
-        if (entry.failed)
-            break;
-    }
-    while (!rq.entries.empty() && rq.entries.front().completed) {
-        auto &entry = rq.entries.front();
         if (entry.leaseHeld) {
             panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
                      "PVRDMA retired WQE lost its MR lease");
+        }
+        if (entry.failed || entry.wqe.signaled) {
+            pvrdma::CompletionRecord record;
+            record.cqHandle = rq.cqHandle;
+            record.qpHandle = handle;
+            record.cqGeneration = rq.cqGeneration;
+            record.qpGeneration = qp.generation;
+            record.workRequestId = entry.wqe.workRequestId;
+            record.opcode = pvrdma::CompletionOpcode::Send;
+            record.status = entry.status;
+            rq.consumer.records.push_back(
+                {record, [this, handle] { markQp(handle); }});
         }
         rq.consumer.target = entry.nextConsumer;
         rq.consumer.pending = true;
@@ -2073,6 +2059,7 @@ Pvrdma::retireSends(uint32_t handle)
         if (terminal) {
             qp.state = pvrdma::QpState::Error;
             qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
+            break;
         }
     }
     if (rq.entries.empty() && !rq.fetchActive &&
@@ -2104,6 +2091,8 @@ Pvrdma::publishConsumer(uint32_t handle, pvrdma::QueueKind kind)
     cp.busy = true;
     cp.pending = false;
     cp.inFlight = cp.target;
+    cp.inFlightRecords = std::move(cp.records);
+    cp.records.clear();
     cp.valueLe = htole(cp.inFlight);
     issueDma(true, address, sizeof(cp.valueLe),
              reinterpret_cast<uint8_t *>(&cp.valueLe), false,
@@ -2130,6 +2119,10 @@ Pvrdma::publishConsumer(uint32_t handle, pvrdma::QueueKind kind)
                  refreshQueueGauges();
                  sampleCurrentQueueOccupancy();
                  checkQueueConservation();
+                 auto records = std::move(cp.inFlightRecords);
+                 cp.inFlightRecords.clear();
+                 for (auto &work : records)
+                     submitCompletion(work.record, std::move(work.done));
                  markQp(handle);
              });
 }
@@ -2152,7 +2145,7 @@ Pvrdma::invalidateRecvCaches()
 bool
 Pvrdma::recvRetired(const Responder &rs, uint64_t seq) const
 {
-    return rs.entries.empty() || seq < rs.entries.front().seq;
+    return seq < rs.completedSeq;
 }
 
 Pvrdma::RecvEntry *
@@ -2424,11 +2417,10 @@ Pvrdma::retireReceives(uint32_t handle)
 {
     auto &rs = responders[handle];
     auto &qp = queuePairs.entries[handle];
-    for (auto &entry : rs.entries) {
+    while (!rs.entries.empty()) {
+        auto &entry = rs.entries.front();
         if (!entry.assigned)
             break;
-        if (entry.completing || entry.retired)
-            continue;
         if (entry.failed) {
             const bool draining = std::any_of(
                 rs.segments.begin(), rs.segments.end(),
@@ -2438,7 +2430,6 @@ Pvrdma::retireReceives(uint32_t handle)
         } else if (!entry.lastArrived || entry.pendingSegments) {
             break;
         }
-        entry.completing = true;
         pvrdma::CompletionRecord record;
         record.cqHandle = qp.recvCqHandle;
         record.qpHandle = handle;
@@ -2451,17 +2442,11 @@ Pvrdma::retireReceives(uint32_t handle)
         record.byteLength = entry.length;
         record.sourceQp = qp.attributes.destinationQpNumber;
         const uint64_t seq = entry.seq;
-        submitCompletion(record, [this, handle, seq] {
-            auto *done = recvEntry(responders[handle], seq);
-            done->completing = false;
-            done->retired = true;
+        rs.consumer.records.push_back({record, [this, handle, seq] {
+            auto &done = responders[handle];
+            done.completedSeq = std::max(done.completedSeq, seq + 1);
             markQp(handle);
-        });
-        if (entry.failed)
-            break;
-    }
-    while (!rs.entries.empty() && rs.entries.front().retired) {
-        auto &entry = rs.entries.front();
+        }});
         if (entry.leaseHeld) {
             panic_if(!pvrdma::releaseMr(memoryRegions, entry.lease),
                      "PVRDMA retired RQ WQE lost its MR lease");
