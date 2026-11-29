@@ -168,7 +168,7 @@ TEST(PvrdmaRocev2Test, ConstantsAndUdpSourcePort)
     EXPECT_EQ(BthOffset, 62);
     EXPECT_EQ(SendHeaderSize, 74);
     EXPECT_EQ(ControlFrameSize, 82);
-    EXPECT_EQ(MaxPayloadSize, 1024);
+    EXPECT_EQ(MaxPayloadSize, 4096);
 
     EXPECT_EQ(udpSourcePort(0, 0, 0), 0xc000);
     EXPECT_EQ(udpSourcePort(1, 0, 0), 0xc001);

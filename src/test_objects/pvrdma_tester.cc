@@ -62,6 +62,9 @@ constexpr Addr PairReceiverRq = 0x2020000;
 constexpr Addr PairReceiverCq = 0x2030000;
 constexpr Addr PairReceiverCqe = 0x2040000;
 constexpr Addr PairReceiverPayload = 0x2050000;
+// Multi-segment test lengths, in path-MTU units: 1 byte past N segments.
+constexpr uint32_t Mtu = pvrdma::FixedMtu;
+constexpr uint32_t MaxCaseLength = 4 * Mtu + 1;
 
 statistics::Counter
 statValue(const std::string &name)
@@ -704,7 +707,7 @@ PvrdmaTester::moveQueuePairToRtsAtomic()
 
     attrs = {};
     attrs.pathMtu = static_cast<pvrdma::Mtu>(
-        htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu1024)));
+        htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu4096)));
     attrs.destinationQpNumber = htole(uint32_t{1});
     attrs.receivePsn = htole(uint32_t{0x12345});
     attrs.maxDestinationReadAtomic = 1;
@@ -1006,7 +1009,7 @@ PvrdmaTester::runTimingQueues()
         verifyResponse(pvrdma::Command::ModifyQp, 0x5050505050505050);
         pvrdma::QpAttr attrs{};
         attrs.pathMtu = static_cast<pvrdma::Mtu>(
-            htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu1024)));
+            htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu4096)));
         attrs.destinationQpNumber = htole(uint32_t{1});
         attrs.receivePsn = htole(uint32_t{0x12345});
         attrs.maxDestinationReadAtomic = 1;
@@ -1317,7 +1320,7 @@ PvrdmaTester::runTimingCompletion()
         verifyResponse(pvrdma::Command::ModifyQp, 0x5050505050505050);
         pvrdma::QpAttr attrs{};
         attrs.pathMtu = static_cast<pvrdma::Mtu>(
-            htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu1024)));
+            htole(static_cast<uint32_t>(pvrdma::Mtu::Mtu4096)));
         attrs.destinationQpNumber = htole(uint32_t{1});
         attrs.addressHandle.portNumber = 1;
         startModifyQp(0x6060606060606060,
@@ -2316,7 +2319,7 @@ PvrdmaTester::runPublicPair()
             break;
           case 6: {
             publicCommand = pvrdma::Command::CreateBind;
-            request.createBind.mtu = htole(pvrdma::FixedMtu);
+            request.createBind.mtu = htole(pvrdma::GidBindMtu);
             request.createBind.gidType = pvrdma::GidTypeRoceV2;
             const auto local = gid(publicEndpoint);
             std::copy(local.begin(), local.end(), request.createBind.newGid);
@@ -2337,7 +2340,7 @@ PvrdmaTester::runPublicPair()
                         pvrdma::QpAttrPort;
             } else if (publicStage == 8) {
                 attrs.qpState = pvrdma::QpState::ReadyToReceive;
-                attrs.pathMtu = pvrdma::Mtu::Mtu1024;
+                attrs.pathMtu = pvrdma::Mtu::Mtu4096;
                 attrs.destinationQpNumber = htole(uint32_t{1});
                 attrs.receivePsn = htole(uint32_t{publicEndpoint ? 0x100U : 0x200U});
                 attrs.maxDestinationReadAtomic = 1;
@@ -2514,7 +2517,7 @@ PvrdmaTester::setupPairEndpoint(
     qp.capabilities.maxSendWr = qp.capabilities.maxRecvWr = 8;
     qp.capabilities.maxSendSge = qp.capabilities.maxRecvSge = 1;
     qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
-    qp.attributes.pathMtu = pvrdma::Mtu::Mtu1024;
+    qp.attributes.pathMtu = pvrdma::Mtu::Mtu4096;
     qp.attributes.pathMigrationState = pvrdma::MigrationState::Migrated;
     qp.attributes.destinationQpNumber = 1;
     qp.attributes.qpAccessFlags = pvrdma::AccessLocalWrite;
@@ -2603,7 +2606,7 @@ PvrdmaTester::setupPair()
         send.sendFlags = htole(i == 1 ? 0U : pvrdma::SendSignaled);
         pvrdma::Sge send_sge{
             htole(static_cast<uint64_t>(PairSenderPayload + 64 * i)),
-            htole(i == 2 ? 0U : i == 5 ? 1025U : 64U),
+            htole(i == 2 ? 0U : i == 5 ? Mtu + 1 : 64U),
             htole(uint32_t{1})};
         std::array<uint8_t, pvrdma::SqStride> send_slot{};
         std::memcpy(send_slot.data(), &send, sizeof(send));
@@ -2659,7 +2662,7 @@ PvrdmaTester::setupPair()
     attrs.qpState = static_cast<pvrdma::QpState>(htole(
         static_cast<uint32_t>(pvrdma::QpState::ReadyToReceive)));
     attrs.pathMtu = static_cast<pvrdma::Mtu>(htole(
-        static_cast<uint32_t>(pvrdma::Mtu::Mtu1024)));
+        static_cast<uint32_t>(pvrdma::Mtu::Mtu4096)));
     attrs.destinationQpNumber = htole(uint32_t{1});
     attrs.receivePsn = htole(uint32_t{0x100});
     attrs.maxDestinationReadAtomic = 1;
@@ -2730,7 +2733,7 @@ PvrdmaTester::postReliabilitySend(uint32_t length)
 {
     auto &qp = rdma->queuePairs.entries[1];
     const uint32_t slot = qp.sqProducerTail & 7;
-    std::array<uint8_t, 4097> payload{};
+    std::array<uint8_t, MaxCaseLength> payload{};
     for (size_t i = 0; i < length; ++i)
         payload[i] = static_cast<uint8_t>(i ^ reliabilityCase ^ 0x5a);
     write(PairSenderPayload, payload);
@@ -3003,7 +3006,7 @@ void
 PvrdmaTester::runSemanticPair()
 {
     static constexpr std::array<uint32_t, 6> Lengths =
-        {0, 1, 64, 1024, 1025, 4097};
+        {0, 1, 64, Mtu, Mtu + 1, MaxCaseLength};
     static constexpr uint32_t InitialPsn = 0x00fffffb;
     const pvrdma::rocev2::MacAddress sender_mac =
         {0x02, 0, 0, 0, 0, 1};
@@ -3021,7 +3024,7 @@ PvrdmaTester::runSemanticPair()
         return psn;
     };
     const auto clear_receive = [&] {
-        std::array<uint8_t, 4097> marker;
+        std::array<uint8_t, MaxCaseLength> marker;
         marker.fill(0xa5);
         write(PairReceiverPayload, marker);
     };
@@ -3047,7 +3050,7 @@ PvrdmaTester::runSemanticPair()
       case TimingStage::SemanticVerify: {
         const uint32_t length = Lengths[reliabilityCase];
         const uint32_t completed = reliabilityCase + 1;
-        const auto received = read<std::array<uint8_t, 4097>>(
+        const auto received = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         for (size_t i = 0; i < received.size(); ++i) {
             const uint8_t expected = i < length ?
@@ -3143,7 +3146,7 @@ PvrdmaTester::runSemanticPair()
         return;
       }
       case TimingStage::SemanticMalformedVerify: {
-        const auto marker = read<std::array<uint8_t, 4097>>(
+        const auto marker = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         const auto sender_ring = read<pvrdma::RingState>(PairSenderQp);
         const auto receiver_ring = read<pvrdma::RingState>(PairReceiverQp);
@@ -3180,7 +3183,7 @@ PvrdmaTester::runSemanticPair()
       case TimingStage::SemanticMalformedValidVerify: {
         const auto receive = read<pvrdma::CompletionQueueElement>(
             PairReceiverCqe + Lengths.size() * pvrdma::CqeSize);
-        const auto marker = read<std::array<uint8_t, 4097>>(
+        const auto marker = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         const uint32_t next_psn = pvrdma::advancePsn(
             expected_psn(Lengths.size() - 1));
@@ -3219,7 +3222,7 @@ PvrdmaTester::runSemanticPair()
       case TimingStage::SemanticRnrVerify: {
         const auto error = read<pvrdma::CompletionQueueElement>(
             PairSenderCqe + Lengths.size() * pvrdma::CqeSize);
-        const auto marker = read<std::array<uint8_t, 4097>>(
+        const auto marker = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         const auto untouched = read<pvrdma::CompletionQueueElement>(
             PairReceiverCqe + (Lengths.size() + 1) * pvrdma::CqeSize);
@@ -3274,7 +3277,7 @@ PvrdmaTester::runSemanticPair()
         auto &qp = rdma->queuePairs.entries[1];
         qp.state = pvrdma::QpState::ReadyToSend;
         qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
-        qp.attributes.pathMtu = pvrdma::Mtu::Mtu1024;
+        qp.attributes.pathMtu = pvrdma::Mtu::Mtu4096;
         qp.attributes.destinationQpNumber = 1;
         qp.attributes.qpAccessFlags = pvrdma::AccessLocalWrite;
         qp.attributes.sendPsn = psn;
@@ -3299,7 +3302,7 @@ PvrdmaTester::runSemanticPair()
       case TimingStage::SemanticShortVerify: {
         const auto error = read<pvrdma::CompletionQueueElement>(
             PairSenderCqe + 7 * pvrdma::CqeSize);
-        const auto marker = read<std::array<uint8_t, 4097>>(
+        const auto marker = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         const auto receive_error = read<pvrdma::CompletionQueueElement>(
             PairReceiverCqe + (Lengths.size() + 1) * pvrdma::CqeSize);
@@ -3716,10 +3719,12 @@ PvrdmaTester::runTransportReviewInterleaving()
       case TimingStage::ReviewVerify: {
         const uint32_t completed = terminal && loading ? 1 : 2;
         const uint32_t receive_completed = terminal && loading ? 1 : 2;
+        // The loaded second WQE is two pages long.
+        const uint32_t loaded_psn = 0x101 + 2 * pvrdma::PageSize / Mtu;
         const uint32_t send_psn = terminal ?
-            (loading ? 0x100 : 0x101) : (loading ? 0x109 : 0x102);
+            (loading ? 0x100 : 0x101) : (loading ? loaded_psn : 0x102);
         const uint32_t receive_psn = terminal && loading ? 0x101 :
-            (loading ? 0x109 : 0x102);
+            (loading ? loaded_psn : 0x102);
         const auto send0 = read<pvrdma::CompletionQueueElement>(PairSenderCqe);
         const auto send1 = read<pvrdma::CompletionQueueElement>(
             PairSenderCqe + pvrdma::CqeSize);
@@ -3879,7 +3884,7 @@ PvrdmaTester::runTransportReviewRnr()
     using Direction = PvrdmaTestLink::Direction;
     using Opcode = pvrdma::rocev2::Opcode;
     using Syndrome = pvrdma::rocev2::Syndrome;
-    static constexpr uint32_t Length = 2049;
+    static constexpr uint32_t Length = 2 * Mtu + 1;
     const bool zero = testMode.find("-zero-") != std::string::npos;
 
     switch (timingStage) {
@@ -4027,7 +4032,7 @@ void
 PvrdmaTester::runReliabilityPair()
 {
     static constexpr std::array<uint32_t, 7> Lengths =
-        {0, 1, 1023, 1024, 1025, 4097, 2049};
+        {0, 1, Mtu - 1, Mtu, Mtu + 1, MaxCaseLength, 2 * Mtu + 1};
     using Direction = PvrdmaTestLink::Direction;
     using FrameId = PvrdmaTestLink::FrameId;
     const auto frame_id = [](Direction direction,
@@ -4204,7 +4209,7 @@ PvrdmaTester::runReliabilityPair()
             exitSimLoop("PVRDMA reliability pair test passed");
             return;
         }
-        const auto received = read<std::array<uint8_t, 4097>>(
+        const auto received = read<std::array<uint8_t, MaxCaseLength>>(
             PairReceiverPayload);
         for (size_t i = 0; i < length; ++i)
             panic_if(received[i] !=
@@ -4513,7 +4518,7 @@ void
 PvrdmaTester::runReliabilityInvalidPair()
 {
     using Opcode = pvrdma::rocev2::Opcode;
-    static constexpr uint32_t Length = 2049;
+    static constexpr uint32_t Length = 2 * Mtu + 1;
 
     switch (timingStage) {
       case TimingStage::Configure:
@@ -4629,7 +4634,7 @@ PvrdmaTester::runReliabilitySequencePair()
             testLink->dropOnce({Direction::Int0ToInt1, Opcode::SendLast,
                                 Syndrome::Ack, 0x102});
         }
-        postReliabilitySend(2049);
+        postReliabilitySend(2 * Mtu + 1);
         timingStage = TimingStage::ReliabilitySequenceFutureInject;
         schedule(testEvent, curTick() + microseconds(100));
         return;
@@ -4667,7 +4672,7 @@ PvrdmaTester::runReliabilitySequencePair()
         qp.state = pvrdma::QpState::ReadyToSend;
         qp.attributes = {};
         qp.attributes.qpState = qp.attributes.currentQpState = qp.state;
-        qp.attributes.pathMtu = pvrdma::Mtu::Mtu1024;
+        qp.attributes.pathMtu = pvrdma::Mtu::Mtu4096;
         qp.attributes.destinationQpNumber = 1;
         qp.attributes.qpAccessFlags = pvrdma::AccessLocalWrite;
         qp.attributes.sendPsn = 0x100;
@@ -4736,7 +4741,7 @@ void
 PvrdmaTester::runReliabilityUnrelatedPair()
 {
     using Opcode = pvrdma::rocev2::Opcode;
-    static constexpr uint32_t Length = 2049;
+    static constexpr uint32_t Length = 2 * Mtu + 1;
     static constexpr uint32_t UnrelatedPsn = 0x456;
     const pvrdma::rocev2::MacAddress sender_mac =
         {0x02, 0, 0, 0, 0, 1};
@@ -4784,7 +4789,7 @@ PvrdmaTester::runReliabilityUnrelatedPair()
         const auto &receiver = *peerRdma;
         const size_t held = rdma->transportWindowSegments == 1 ? 1 : 2;
         // QP 1 still holds exactly its partial message: one accepted
-        // 1 KiB segment into one leased RQ WQE.
+        // full segment into one leased RQ WQE.
         const auto &responder = receiver.responders[1];
         const auto open = std::count_if(
             responder.entries.begin(), responder.entries.end(),
@@ -4844,7 +4849,7 @@ PvrdmaTester::runReliabilityUnrelatedPair()
 void
 PvrdmaTester::runReliabilityCqPair()
 {
-    static constexpr uint32_t Length = 1025;
+    static constexpr uint32_t Length = Mtu + 1;
 
     switch (timingStage) {
       case TimingStage::Configure: {

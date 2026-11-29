@@ -52,7 +52,7 @@ inline constexpr size_t SendHeaderSize = BthOffset + BthSize;
 inline constexpr size_t AethOffset = SendHeaderSize;
 inline constexpr size_t ControlFrameSize =
     SendHeaderSize + AethSize + IcrcSize;
-inline constexpr size_t MaxPayloadSize = 1024;
+inline constexpr size_t MaxPayloadSize = 4096;
 inline constexpr uint32_t FlowLabelMask = 0x000fffff;
 inline constexpr uint32_t Field24Mask = 0x00ffffff;
 

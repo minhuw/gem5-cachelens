@@ -536,7 +536,7 @@ TEST(PvrdmaCommandTest, ValidatesQueryPortAndPkey)
               static_cast<uint32_t>(PortState::Active));
     EXPECT_EQ(letoh(static_cast<uint32_t>(
                   response.queryPort.attributes.maxMtu)),
-              static_cast<uint32_t>(Mtu::Mtu1024));
+              static_cast<uint32_t>(Mtu::Mtu4096));
     EXPECT_EQ(letoh(response.queryPort.attributes.gidTableLength), 8);
     EXPECT_EQ(letoh(response.queryPort.attributes.pkeyTableLength), 1);
     EXPECT_EQ(letoh(response.queryPort.attributes.maxMessageSize),
@@ -583,7 +583,7 @@ TEST(PvrdmaCommandTest, ValidatesGidBindBoundsMtuTypeAndDestroyMatch)
 
     request.header.command = htole(
         static_cast<uint32_t>(Command::CreateBind));
-    request.createBind.mtu = htole(FixedMtu);
+    request.createBind.mtu = htole(GidBindMtu);
     request.createBind.index = htole(uint32_t{7});
     request.createBind.gidType = GidTypeRoceV2;
     std::copy(gid.begin(), gid.end(), request.createBind.newGid);
@@ -601,7 +601,7 @@ TEST(PvrdmaCommandTest, ValidatesGidBindBoundsMtuTypeAndDestroyMatch)
     request.createBind.mtu = htole(uint32_t{2048});
     EXPECT_EQ(processCommand(request, response, gids, valid, objects,
                              range).error, CommandError);
-    request.createBind.mtu = htole(FixedMtu);
+    request.createBind.mtu = htole(GidBindMtu);
     request.createBind.gidType = uint8_t{1};
     EXPECT_EQ(processCommand(request, response, gids, valid, objects,
                              range).error, CommandError);
@@ -1544,8 +1544,9 @@ TEST(PvrdmaTransportTest, ComputesCanonicalSegmentsAndLeaseRanges)
 {
     for (const auto &[length, count] : {
              std::pair{0U, uint16_t{1}}, {1U, uint16_t{1}},
-             {1023U, uint16_t{1}}, {1024U, uint16_t{1}},
-             {1025U, uint16_t{2}}, {MaxMessageSize, uint16_t{65535}}}) {
+             {1025U, uint16_t{1}}, {4095U, uint16_t{1}},
+             {4096U, uint16_t{1}}, {4097U, uint16_t{2}},
+             {8193U, uint16_t{3}}, {MaxMessageSize, uint16_t{65535}}}) {
         uint16_t actual = 0;
         EXPECT_TRUE(segmentGeometry(length, actual));
         EXPECT_EQ(actual, count);
@@ -1813,7 +1814,7 @@ TEST(PvrdmaQpTest, ReachesRtsQueriesStoredAttributesAndResets)
 
     QpAttr rtr{};
     rtr.pathMtu = static_cast<Mtu>(
-        htole(static_cast<uint32_t>(Mtu::Mtu1024)));
+        htole(static_cast<uint32_t>(Mtu::Mtu4096)));
     rtr.destinationQpNumber = htole(uint32_t{0x12345});
     rtr.receivePsn = htole(uint32_t{0x54321});
     rtr.maxDestinationReadAtomic = 1;
@@ -1963,7 +1964,7 @@ TEST(PvrdmaQpTest, RejectsInvalidTransitionsAndResetsNonemptyQueues)
                      QpAttrMinRnrTimer | QpAttrDestinationQpn,
                      rtr, response).error, CommandError);
     rtr.pathMtu = static_cast<Mtu>(
-        htole(static_cast<uint32_t>(Mtu::Mtu1024)));
+        htole(static_cast<uint32_t>(Mtu::Mtu4096)));
     for (const uint32_t qpn : {0U, rocev2::Field24Mask,
                                rocev2::Field24Mask + 1}) {
         rtr.destinationQpNumber = htole(qpn);
@@ -2047,7 +2048,7 @@ TEST(PvrdmaQpTest, ValidatesRestoreCountersGeometryStateAndGeneration)
     qp.state = QpState::ReadyToSend;
     qp.attributes.qpState = QpState::ReadyToSend;
     qp.attributes.currentQpState = QpState::ReadyToSend;
-    qp.attributes.pathMtu = Mtu::Mtu1024;
+    qp.attributes.pathMtu = Mtu::Mtu4096;
     qp.attributes.qpAccessFlags = AccessLocalWrite;
     qp.attributes.destinationQpNumber = 1;
     qp.attributes.portNumber = 1;

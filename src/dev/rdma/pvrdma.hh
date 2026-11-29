@@ -51,7 +51,10 @@ inline constexpr uint32_t SqStride = 128;
 inline constexpr uint32_t RqStride = 32;
 inline constexpr uint32_t SupportedMrAccess = AccessLocalWrite |
     AccessRemoteWrite | AccessRemoteRead | AccessRemoteAtomic;
-inline constexpr uint32_t FixedMtu = 1024;
+inline constexpr uint32_t FixedMtu = rocev2::MaxPayloadSize;
+// Linux binds every GID with IB_MTU_1024 (vmw_pvrdma pvrdma_main.c),
+// independent of the path MTU.
+inline constexpr uint32_t GidBindMtu = 1024;
 inline constexpr uint32_t MaxMessageSegments =
     std::numeric_limits<uint16_t>::max();
 inline constexpr uint32_t MaxMessageSize = MaxMessageSegments * FixedMtu;
@@ -1546,7 +1549,7 @@ validStoredQpAttributes(const QueuePair &qp)
             !attr.timeout && !attr.retryCount && !attr.rnrRetry &&
             zeroAddressVector(attr.addressHandle);
 
-    if (attr.pathMtu != Mtu::Mtu1024 ||
+    if (attr.pathMtu != Mtu::Mtu4096 ||
         !validQpn(attr.destinationQpNumber) || !validPsn(attr.receivePsn) ||
         attr.maxDestinationReadAtomic > 1 || attr.minRnrTimer > 31 ||
         !validAddressVector(attr.addressHandle))
@@ -2074,7 +2077,7 @@ queryPort(const CommandRequest &request, CommandResponse &response)
     attrs.state = static_cast<PortState>(
         htole(static_cast<uint32_t>(PortState::Active)));
     attrs.maxMtu = static_cast<Mtu>(
-        htole(static_cast<uint32_t>(Mtu::Mtu1024)));
+        htole(static_cast<uint32_t>(Mtu::Mtu4096)));
     attrs.activeMtu = attrs.maxMtu;
     attrs.gidTableLength = htole(GidTableEntries);
     attrs.maxMessageSize = htole(MaxMessageSize);
@@ -2112,7 +2115,7 @@ createBind(const CommandRequest &request, GidTable &gids,
     const auto &bind = request.createBind;
     const uint32_t index = letoh(bind.index);
     if (letoh(request.header.reserved) != 0 || index >= GidTableEntries ||
-        letoh(bind.mtu) != FixedMtu || bind.gidType != GidTypeRoceV2 ||
+        letoh(bind.mtu) != GidBindMtu || bind.gidType != GidTypeRoceV2 ||
         ipv4MappedGid(bind.newGid))
         return {false, CommandError};
 
@@ -2378,7 +2381,7 @@ modifyQp(const CommandRequest &request, CommandResponse &response,
     } else if (success && qp->state == QpState::Init &&
                attrs.qpState == QpState::ReadyToReceive) {
         success = transition_mask == RtrMask &&
-            attrs.pathMtu == Mtu::Mtu1024 &&
+            attrs.pathMtu == Mtu::Mtu4096 &&
             validQpn(attrs.destinationQpNumber) &&
             validPsn(attrs.receivePsn) &&
             attrs.maxDestinationReadAtomic <= 1 &&

@@ -37,19 +37,19 @@ class Pvrdma(PciDevice):
     control_completion_latency = Param.Latency(
         "10us", "Conservative DSR and command PIO completion latency"
     )
-    # 40 Gb/s x 100 us RTT is 500 KB = 488 1 KiB segments; 1024 covers
+    # 40 Gb/s x 100 us RTT is 500 KB = 122 4 KiB segments; 256 covers
     # twice that per QP.
     transport_window_segments = Param.Unsigned(
-        1024, "Maximum unacknowledged SEND segments per QP"
+        256, "Maximum unacknowledged SEND segments per QP"
     )
     ack_coalesce_segments = Param.Unsigned(
-        16, "Responder ACKs at least every N placed segments and at every "
+        4, "Responder ACKs at least every N placed segments and at every "
         "message end"
     )
     max_outstanding_dma = Param.Unsigned(
         64, "Datapath DMA requests in flight device-wide"
     )
     rx_buffer_segments = Param.Unsigned(
-        2048, "Accepted receive segments awaiting placement; more are dropped"
+        512, "Accepted receive segments awaiting placement; more are dropped"
     )
     rq_prefetch = Param.Unsigned(4, "RQ WQEs fetched ahead per QP")
