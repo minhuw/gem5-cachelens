@@ -634,6 +634,9 @@ BaseCPU::takeOverFrom(BaseCPU *oldCPU)
 
     previousState = oldCPU->previousState;
     previousCycle = oldCPU->previousCycle;
+    // A thread switched between MONITOR and MWAIT must keep its armed
+    // address; the fresh CPU's monitor would otherwise point at vaddr 0.
+    addressMonitor = oldCPU->addressMonitor;
 
     _switchedOut = false;
 
@@ -739,6 +742,9 @@ BaseCPU::serialize(CheckpointOut &cp) const
             ScopedCheckpointSection sec(cp, csprintf("xc.%i", i));
             interrupts[i]->serialize(cp);
             serializeThread(cp, i);
+            const AddressMonitor &monitor = addressMonitor[i];
+            paramOut(cp, "monitorArmed", monitor.armed);
+            paramOut(cp, "monitorVAddr", monitor.vAddr);
         }
     }
 }
@@ -756,6 +762,10 @@ BaseCPU::unserialize(CheckpointIn &cp)
             ScopedCheckpointSection sec(cp, csprintf("xc.%i", i));
             interrupts[i]->unserialize(cp);
             unserializeThread(cp, i);
+            // Optional: checkpoints from before monitor state was saved.
+            AddressMonitor &monitor = addressMonitor[i];
+            optParamIn(cp, "monitorArmed", monitor.armed);
+            optParamIn(cp, "monitorVAddr", monitor.vAddr);
         }
     }
 }
