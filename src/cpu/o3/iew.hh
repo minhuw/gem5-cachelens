@@ -405,6 +405,9 @@ class IEW
     /** Writeback width. */
     unsigned wbWidth;
 
+    /** Last wbCycle the IEW->commit time buffer holds (forwardComSize). */
+    unsigned wbMaxCycle;
+
     /** Number of active threads. */
     ThreadID numThreads;
 

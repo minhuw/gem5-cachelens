@@ -78,6 +78,7 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       wbNumInst(0),
       wbCycle(0),
       wbWidth(params.wbWidth),
+      wbMaxCycle(params.forwardComSize),
       numThreads(params.numThreads),
       iewStats(cpu)
 {
@@ -543,6 +544,14 @@ IEW::instToCommit(const DynInstPtr& inst)
         if (wbNumInst == wbWidth) {
             ++wbCycle;
             wbNumInst = 0;
+            // Past the time buffer's future the index wraps into a slot
+            // that advance() clears, so the instruction would never reach
+            // commit and the ROB head would wait forever.
+            fatal_if(wbCycle > wbMaxCycle,
+                     "IEW writeback of [sn:%llu] needs wbCycle %u, past "
+                     "forwardComSize (%u) at wbWidth %u; increase "
+                     "forwardComSize.\n",
+                     inst->seqNum, wbCycle, wbMaxCycle, wbWidth);
         }
     }
 
