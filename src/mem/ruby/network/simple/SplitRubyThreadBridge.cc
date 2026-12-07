@@ -43,7 +43,7 @@ class SplitRubyThreadBridge::Fence : public BaseGlobalEventTemplate<Fence>
     uint64_t traceSamples = 0, spreadSum = 0, spreadMax = 0;
     uint64_t latestTies = 0;
     struct ArrivalSample { uint64_t lag = 0; bool latest = false; };
-    std::array<ArrivalSample, 8> arrivalSample{};
+    std::array<ArrivalSample, 16> arrivalSample{};
 
     static uint64_t hostNs()
     {
@@ -258,9 +258,12 @@ SplitRubyThreadBridge::SplitRubyThreadBridge(const Params &p)
              "Mailbox fence requires thread+spin_wait+fuse_sync");
     fatal_if(mailboxFence && fenceLeader >= queueCount, "Invalid mailbox fence leader");
     fatal_if(syncTraceStride && mode != "thread", "Sync tracing requires thread mode");
-    fatal_if(!quantum || buffers.empty() || buffers.size() != sources.size() ||
-             buffers.size() != destinations.size() || controllers.empty() ||
-             controllers.size() != routers.size() || queueCount < 2 || queueCount > 8 ||
+    // Explicit managers may partition whole systems with no Ruby cut (their
+    // only crossings are timed handoffs such as a SplitEtherLink).
+    fatal_if(!quantum || (managers.empty() && (buffers.empty() || controllers.empty())) ||
+             buffers.size() != sources.size() ||
+             buffers.size() != destinations.size() ||
+             controllers.size() != routers.size() || queueCount < 2 || queueCount > 16 ||
              managers.size() != managerRoles.size() ||
              (!routerRoles.empty() && routerRoles.size() != routers.size()), "Invalid thread partition");
     fatal_if(!split::supportsProtocol(ruby) || ruby->getBlockSizeBytes() != 64,

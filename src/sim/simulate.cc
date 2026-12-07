@@ -175,8 +175,8 @@ static std::vector<GlobalSimLoopExitEvent *> retiredSimulationLimits;
 std::vector<EventQueue *>
 addStoppedEventQueues(unsigned count)
 {
-    fatal_if(count < 2 || count > 8,
-             "Queue promotion requires between 2 and 8 total queues");
+    fatal_if(count < 2 || count > 16,
+             "Queue promotion requires between 2 and 16 total queues");
     fatal_if(inParallelMode || numMainEventQueues != 1 ||
              curEventQueue() != getEventQueue(0),
              "Queue promotion requires one stopped main queue");

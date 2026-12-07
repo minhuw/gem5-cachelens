@@ -194,8 +194,8 @@ def attach_roles(
 
     controllers, role_of = [], {}
     for controller, role in roles:
-        if not isinstance(role, int) or not 1 <= role <= 7:
-            raise ValueError(f"{controller.path()}: queue must be in 1..7")
+        if not isinstance(role, int) or not 1 <= role <= 15:
+            raise ValueError(f"{controller.path()}: queue must be in 1..15")
         if controller.path() in role_of:
             raise ValueError(f"{controller.path()}: assigned twice")
         role_of[controller.path()] = role
@@ -358,4 +358,218 @@ def attach_chi(
         spin_wait=spin_wait,
         fuse_sync=fuse_sync,
         mailbox_fence=mailbox_fence,
+    )
+
+
+def _private_caches(hierarchy, cpu, chi):
+    """(trees moved with one CPU, those of them with a network router)."""
+    if chi:
+        cluster = hierarchy.core_clusters[cpu]
+        caches = [cluster.l1i, cluster.l1d, cluster.l2]
+        return caches, caches
+    # MESI_Three_Level: the private L1 (L0Cache) reaches its private L2
+    # (L1Cache) over direct buffers; only the L2 has a router.
+    return ([hierarchy.l1_controllers[cpu], hierarchy.l2_controllers[cpu]],
+            [hierarchy.l2_controllers[cpu]])
+
+
+def attach(
+    root,
+    board,
+    mode,
+    cpus,
+    llc_queue=0,
+    systems=(),
+    quantum=1000,
+    value_transport=None,
+    spin_wait=False,
+    fuse_sync=False,
+    mailbox_fence=False,
+):
+    """Partition one board's CPUs (MESI_Three_Level or CHI) and whole systems.
+
+    ``cpus`` maps CPU index to queue: each listed CPU moves with its private
+    caches and their routers, and the network links between queues are cut.
+    ``llc_queue`` moves every LLC slice (MESI L3 / CHI HNF) with its router.
+    ``systems`` lists ``(simobject, queue)``: each subtree moves whole, with
+    no Ruby cut inside it; its only crossings must be timed handoffs (for
+    example the two ends of a SplitEtherLink). Everything else, including
+    devices, DMA, directories/memory and unlisted CPUs, stays on queue 0.
+    ``value_transport`` defaults to clones for CHI (no wire codec) and to
+    the checked wire codec for MESI_Three_Level.
+    """
+    if mode not in ("fenced", "thread"):
+        raise ValueError("attach partitions need fenced or thread mode")
+    if spin_wait and mode != "thread":
+        raise ValueError("spin_wait requires thread mode")
+    if fuse_sync and mode != "thread":
+        raise ValueError("fuse_sync requires thread mode")
+    if mailbox_fence and not (mode == "thread" and spin_wait and fuse_sync):
+        raise ValueError("mailbox_fence requires thread, spin_wait and fuse_sync")
+    if not isinstance(quantum, int) or quantum <= 0:
+        raise ValueError("quantum must be a positive number of ticks")
+    if getattr(root, "split_hnf", None) is not None:
+        raise ValueError("root already has a thread bridge")
+    hierarchy = board.get_cache_hierarchy()
+    protocol = hierarchy.get_coherence_protocol()
+    chi = protocol == CoherenceProtocol.CHI
+    if not chi and protocol != CoherenceProtocol.MESI_THREE_LEVEL:
+        raise ValueError("attach supports the CacheLens CHI and MESI hierarchies")
+    if value_transport is None:
+        value_transport = chi
+    if chi and mode == "thread" and not value_transport:
+        raise ValueError("CHI has no wire codec; thread mode needs value_transport")
+    network = hierarchy.ruby_system.network
+    if not network.ext_links or not network.int_links:
+        raise ValueError("attach after board._pre_instantiate()")
+    cores = board.get_processor().get_cores()
+    if any(not isinstance(c, int) or not 0 <= c < len(cores) for c in cpus):
+        raise ValueError("cpus must name existing CPU indices")
+    if chi and cpus and not bool(getattr(board, "partition_timing", False)):
+        raise ValueError("CHI CPU partitions require ArmSystem.partition_timing=True")
+
+    pinned = {}
+    for index, core in enumerate(cores):
+        if index not in cpus:
+            for obj in core.get_simobject().descendants():
+                pinned[obj.path()] = "CPUs outside the layout stay on queue 0"
+            for tree in _private_caches(hierarchy, index, chi)[0]:
+                for obj in tree.descendants():
+                    pinned[obj.path()] = "private caches of unmoved CPUs stay on queue 0"
+    stay = (list(hierarchy.memory_controllers) + list(hierarchy.dma_requestors)
+            + list(hierarchy.misc_nodes)) if chi else (
+            list(hierarchy.directory_controllers) + list(hierarchy.dma_controllers))
+    for controller in stay:
+        for obj in controller.descendants():
+            pinned[obj.path()] = "controllers with device or memory ports cannot move"
+
+    managers = {}
+
+    def own(tree, role):
+        for obj in tree.descendants():
+            path = obj.path()
+            if path in pinned:
+                raise ValueError(f"partition would move {path}: {pinned[path]}")
+            previous = managers.get(path)
+            if previous and previous[1] != role:
+                raise ValueError(f"Conflicting ownership: {path}")
+            managers[path] = (obj, role)
+
+    routed = []
+    for cpu, role in sorted(cpus.items()):
+        own(cores[cpu].get_simobject(), role)
+        trees, with_router = _private_caches(hierarchy, cpu, chi)
+        for tree in trees:
+            own(tree, role)
+        routed.extend((controller, role) for controller in with_router)
+    if llc_queue:
+        for llc in (hierarchy.hnfs if chi else hierarchy.l3_controllers):
+            own(llc, llc_queue)
+            routed.append((llc, llc_queue))
+
+    routers, router_role = [], {}
+    for controller, role in routed:
+        ext = [e for e in network.ext_links if e.ext_node is controller]
+        if len(ext) != 1:
+            raise ValueError(f"{controller.path()}: expected one ext link")
+        router = ext[0].int_node
+        own(router, role)
+        routers.append(router)
+        router_role[router.path()] = role
+    moved = {c.path(): role for c, role in routed}
+    for link in network.ext_links:
+        role = router_role.get(link.int_node.path())
+        if role is not None and moved.get(link.ext_node.path(), 0) != role:
+            raise ValueError(f"{link.int_node.path()} serves controllers on two queues")
+
+    board_path = board.path()
+    for system, role in systems:
+        path = system.path()
+        if (path + ".").startswith(board_path + ".") or (board_path + ".").startswith(path + "."):
+            raise ValueError(f"{path} overlaps the partitioned board")
+        if not isinstance(role, int) or role < 1:
+            raise ValueError(f"{path}: system queue must be >= 1")
+        own(system, role)
+
+    roles = sorted({role for _, role in managers.values()})
+    queue_count = max(roles, default=0) + 1
+    if roles != list(range(1, queue_count)) or not 2 <= queue_count <= 16:
+        raise ValueError("queues must be numbered 1..N-1 (N <= 16) without gaps")
+
+    fixGlobalFrequency()
+    ruby_period = _clock_period(hierarchy.ruby_system)
+    if routed and quantum > ruby_period:
+        raise ValueError("Ruby PIO handoffs need quantum <= one Ruby cycle")
+    if chi and cpus:
+        wire_latency = int(board.partition_wire_latency.getValue())
+        gic_latency = int(board.realview.gic.int_latency.getValue())
+        if ruby_period != 1000 or quantum > min(ruby_period, wire_latency, gic_latency):
+            raise ValueError("CPU partitions require 1GHz Ruby and quantum <= wire/PIO/GIC lookahead")
+    buffers, sources, destinations, links = [], [], [], []
+    for index, link in enumerate(network.int_links):
+        source = router_role.get(link.src_node.path(), 0)
+        destination = router_role.get(link.dst_node.path(), 0)
+        if destination:
+            # Link buffers are parented under int_links, not their consumers.
+            own(link, destination)
+        if source == destination:
+            continue
+        period = _clock_period(link.src_node)
+        if period != ruby_period or _clock_period(link.dst_node) != ruby_period:
+            raise ValueError(f"{link.path()}: cut endpoints must use the Ruby clock")
+        latency = int(link.latency) * period
+        if quantum > latency:
+            raise ValueError(
+                f"quantum {quantum} exceeds the {latency}-tick lookahead of {link.path()}"
+            )
+        if any(int(buffer.buffer_size) != 0 for buffer in link.buffers):
+            raise ValueError(f"{link.path()}: bounded cut buffers unsupported")
+        buffers.extend(link.buffers)
+        sources.extend([source] * len(link.buffers))
+        destinations.extend([destination] * len(link.buffers))
+        links.append(dict(index=index, link=link.path(), source=source,
+                          destination=destination, latency=latency,
+                          buffers=[buffer.path() for buffer in link.buffers]))
+
+    from m5.objects import SplitRubyThreadBridge
+
+    ordered = sorted(managers.values(), key=lambda entry: entry[0].path())
+    root.sim_quantum = quantum
+    root.split_hnf = SplitRubyThreadBridge(
+        ruby_system=hierarchy.ruby_system,
+        control_cpu=cores[0].get_simobject(),
+        mode=mode,
+        quantum=quantum,
+        spin_wait=spin_wait,
+        fuse_sync=fuse_sync,
+        mailbox_fence=mailbox_fence,
+        queue_count=queue_count,
+        managers=[obj for obj, _ in ordered],
+        manager_roles=[role for _, role in ordered],
+        controllers=[controller for controller, _ in routed],
+        routers=routers,
+        router_roles=[role for _, role in routed],
+        value_transport=value_transport,
+        buffers=buffers,
+        source_roles=sources,
+        destination_roles=destinations,
+    )
+    return dict(
+        mode=mode,
+        queue_count=queue_count,
+        quantum=quantum,
+        value_transport=value_transport,
+        spin_wait=spin_wait,
+        fuse_sync=fuse_sync,
+        mailbox_fence=mailbox_fence,
+        cpu_roles={int(cpu): role for cpu, role in sorted(cpus.items())},
+        llc_queue=llc_queue,
+        systems={system.path(): role for system, role in systems},
+        ruby_period=ruby_period,
+        roles={controller.path(): role for controller, role in routed},
+        routers=dict(router_role),
+        links=links,
+        cut_buffers=len(buffers),
+        managers={path: role for path, (_, role) in sorted(managers.items())},
+        occupancy_contract=OCCUPANCY_CONTRACT,
     )
