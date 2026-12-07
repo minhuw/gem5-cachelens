@@ -45,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -890,6 +891,17 @@ class EventQueue
     size_t moveManagedEventsWhileStopped(
         const std::vector<std::pair<EventManager *, EventQueue *>> &moves);
 
+    /**
+     * Put the pending events of the listed managers on top of their
+     * same-tick, same-priority bins, keeping their relative order: the order
+     * moveManagedEventsWhileStopped() gives events moved here from another
+     * queue. Lets a single-queue run reproduce a multi-queue merge.
+     *
+     * @return Number of events restacked.
+     */
+    size_t restackManagedEventsWhileStopped(
+        const std::vector<EventManager *> &managers);
+
     // Audit the actual scheduled-event lists after stopped ownership changes.
     // Names only reject untracked events; they never infer migration ownership.
     void verifyManagerOwnershipWhileStopped(
@@ -1205,6 +1217,26 @@ EventQueue::verifyManagerOwnershipWhileStopped(
             }
         }
     }
+}
+
+inline size_t
+EventQueue::restackManagedEventsWhileStopped(
+    const std::vector<EventManager *> &managers)
+{
+    fatal_if(inParallelMode || !async_queue.empty(),
+             "Event restacking requires a stopped queue without async events");
+    std::unordered_set<EventManager *> listed(managers.begin(), managers.end());
+    std::vector<Event *> pending;
+    for (Event *bin = head; bin; bin = bin->nextBin)
+        for (Event *event = bin; event; event = event->nextInBin)
+            if (listed.count(event->schedulingManager) && !event->globalEvent())
+                pending.push_back(event);
+    // insert() pushes onto a bin's stack: reinsert in reverse service order.
+    for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+        remove(*it);
+        insert(*it);
+    }
+    return pending.size();
 }
 
 /**

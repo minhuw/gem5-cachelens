@@ -346,6 +346,21 @@ SplitRubyThreadBridge::ownedManagers() const
     return result;
 }
 
+void SplitRubyThreadBridge::restackPartition()
+{
+    // Fenced mode keeps every role on queue 0, interleaved in insertion
+    // order. Thread demotion moves each role's pending events back to queue
+    // 0 on top of each same-tick bin, role 1 first (movePartition(false));
+    // replay that order so fenced and thread stay identical after deactivation.
+    std::vector<std::vector<EventManager *>> byRole(queueCount);
+    for (unsigned i = 0; i < managers.size(); ++i)
+        if (managerRoles[i]) byRole.at(managerRoles[i]).push_back(managers[i]);
+    for (const auto &[manager, role] : ownedManagers())
+        if (role) byRole.at(role).push_back(manager);
+    for (unsigned role = 1; role < queueCount; ++role)
+        curEventQueue()->restackManagedEventsWhileStopped(byRole[role]);
+}
+
 void SplitRubyThreadBridge::movePartition(bool activate)
 {
     std::vector<std::pair<EventManager *, EventQueue *>> moves;
@@ -743,6 +758,8 @@ void SplitRubyThreadBridge::deactivate()
             if (spinWaitRequested) Barrier::useSpinForNewBarriers(false);
             for (auto &manager : testManagers)
                 manager->setEventQueueWhileStopped(getEventQueue(0));
+        } else {
+            restackPartition();
         }
         PartitionParticipant::endAllWhileStopped();
     }

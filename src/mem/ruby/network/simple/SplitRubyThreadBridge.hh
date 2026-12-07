@@ -86,6 +86,7 @@ class SplitRubyThreadBridge : public SimObject, private PartitionParticipant
     void moveIsland(EventQueue *from, EventQueue *to);
     std::vector<std::pair<EventManager *, int>> ownedManagers() const;
     void movePartition(bool activate);
+    void restackPartition();
     void beginWhileStopped() override;
     Tick nextFenceTick() const;
     void scheduleIoTests();
