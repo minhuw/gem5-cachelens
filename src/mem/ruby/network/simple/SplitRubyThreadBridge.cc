@@ -641,7 +641,9 @@ void SplitRubyThreadBridge::deliver()
                      frame.issued + frame.latency < now, "Late full-system Ruby delivery");
             stagingTicks[frame.channel] += now - frame.issued;
             auto value = decode(frame);
-            EventQueue::ScopedMigration context(getEventQueue(destinations[frame.channel]));
+            // Fenced mode has one queue; getEventQueue() would create more.
+            EventQueue::ScopedMigration context(mode == "thread" ?
+                getEventQueue(destinations[frame.channel]) : curEventQueue());
             buffers[frame.channel]->enqueue(value, frame.issued, frame.latency,
                                             false, false, frame.bypass, true);
         }
