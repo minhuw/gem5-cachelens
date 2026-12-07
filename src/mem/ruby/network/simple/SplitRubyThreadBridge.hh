@@ -34,6 +34,8 @@ class SplitRubyThreadBridge : public SimObject, private PartitionParticipant
         bool localRequestValid;
     };
     RubySystem *ruby;
+    // Owner of each cut buffer's messages (empty: all belong to ruby).
+    const std::vector<RubySystem *> bufferRubies;
     BaseCPU *controlCpu;
     const std::string mode;
     const bool spinWaitRequested;

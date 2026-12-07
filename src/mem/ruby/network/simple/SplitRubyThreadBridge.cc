@@ -238,7 +238,8 @@ class SplitRubyThreadBridge::Fence : public BaseGlobalEventTemplate<Fence>
 };
 
 SplitRubyThreadBridge::SplitRubyThreadBridge(const Params &p)
-    : SimObject(p), ruby(p.ruby_system), controlCpu(p.control_cpu), mode(p.mode),
+    : SimObject(p), ruby(p.ruby_system), bufferRubies(p.buffer_ruby_systems),
+      controlCpu(p.control_cpu), mode(p.mode),
       spinWaitRequested(p.spin_wait), fuseSync(p.fuse_sync),
       mailboxFence(p.mailbox_fence), fenceLeader(p.fence_leader),
       syncTraceStride(p.sync_trace_stride), quantum(p.quantum),
@@ -266,6 +267,13 @@ SplitRubyThreadBridge::SplitRubyThreadBridge(const Params &p)
              controllers.size() != routers.size() || queueCount < 2 || queueCount > 16 ||
              managers.size() != managerRoles.size() ||
              (!routerRoles.empty() && routerRoles.size() != routers.size()), "Invalid thread partition");
+    fatal_if(!bufferRubies.empty() && bufferRubies.size() != buffers.size(),
+             "Invalid cut buffer Ruby owners");
+    for (auto *owner : bufferRubies)
+        fatal_if(!split::supportsProtocol(owner) || owner->getBlockSizeBytes() != 64 ||
+                 owner->getRandomization() || owner->clockPeriod() != ruby->clockPeriod(),
+                 "Cut buffer Ruby systems must match the bridge's protocol, line, clock "
+                 "and determinism");
     fatal_if(!split::supportsProtocol(ruby) || ruby->getBlockSizeBytes() != 64,
              "Thread bridge requires 64-byte lines and MESI_Three_Level or CHI "
              "(Ruby protocol: %s)", ruby->getProtocolInfo().getName());
@@ -569,7 +577,8 @@ void SplitRubyThreadBridge::capture(unsigned channel, MsgPtr message, Tick issue
 
 MsgPtr SplitRubyThreadBridge::decode(const Frame &frame)
 {
-    auto value = valueTransport ? frame.value : split::decode(frame.bytes, ruby);
+    auto value = valueTransport ? frame.value : split::decode(frame.bytes,
+        bufferRubies.empty() ? ruby : bufferRubies[frame.channel]);
     split::attachLocalRequest(*value, {frame.localRequest, frame.localRequestValid});
     return value;
 }
