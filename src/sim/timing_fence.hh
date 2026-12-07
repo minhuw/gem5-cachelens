@@ -24,7 +24,7 @@ class PacketQueue;
 enum class TimingFenceDomain : uint8_t
 {
     RubyPioRequest, RubyPioResponse, RubyPioPortResponse, PacketQueueSend, IoTest,
-    ArmPpi, ArmGic, ArmSev, ArmTlbi, ArmPower
+    ArmPpi, ArmGic, ArmSev, ArmTlbi, ArmPower, EtherLink
 };
 
 // Endpoint IDs are full port names (packet queues use their send-event name),
