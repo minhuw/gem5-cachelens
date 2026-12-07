@@ -120,6 +120,9 @@ WeightBased::findRoute(const Message &msg,
             // Next, we update the msg_destination not to include
             // those nodes that were already handled by this link
             msg_dsts.removeNetDest(dst);
+            // No later link can intersect an empty set: stop scanning.
+            if (msg_dsts.isEmpty())
+                break;
         }
     }
 
