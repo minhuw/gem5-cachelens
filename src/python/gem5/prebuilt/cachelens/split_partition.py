@@ -18,8 +18,10 @@ before ``m5.instantiate()``. With the simulation stopped, call
 after the partitioned ``m5.simulate``. Activation must be cold (before the
 first ``m5.simulate``) or follow a consumed workbegin exit.
 
-Fenced mode keeps one event queue and captures no Ruby messages. It dispatches
-forced IO crossings in the same canonical order as thread mode.
+Fenced mode keeps one event queue but stages cut-link messages and IO
+crossings exactly as thread mode does, delivering them at the same fence ticks
+in the same canonical order: it is the thread schedule on one host thread, and
+a fenced and a thread run of the same layout are identical.
 
 Only message transport differs by protocol: MESI_Three_Level crosses through
 its checked wire codec, CHI (no codec) through shared-process value clones.
@@ -33,8 +35,8 @@ timed handoffs.
 In thread mode a cut buffer holds a message only from its delivery at the
 fence; the staging time before is reported per buffer by ``SPLIT_FS_STAGE``
 (``occupancy_contract``). The raw ``m_buf_msgs`` average of a cut buffer
-therefore differs from a fenced run by exactly the staged ticks divided by
-the measured interval; every other statistic is expected to be identical.
+therefore differs from an unpartitioned run by the staged ticks divided by
+the measured interval; fenced and thread runs stage identically.
 """
 
 from m5.objects import (

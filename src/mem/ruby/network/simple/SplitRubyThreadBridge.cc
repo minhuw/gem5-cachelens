@@ -394,6 +394,12 @@ void SplitRubyThreadBridge::armDispatcher()
     Tick next = MaxTick;
     for (const auto &batch : calls)
         for (const auto &call : batch) next = std::min(next, call.when);
+    // Staged Ruby messages wait for the next lattice fence, as in thread mode.
+    for (const auto &batch : pending)
+        if (!batch.empty()) {
+            next = std::min(next, activation + ((curTick() - activation) / quantum + 1) * quantum);
+            break;
+        }
     if (next == MaxTick) return;
     fatal_if(next < curTick(), "Late serial dispatcher deadline");
     if (!dispatcher.scheduled()) schedule(dispatcher, next);
@@ -534,8 +540,10 @@ void SplitRubyThreadBridge::activate()
         if (managers.empty()) moveIsland(getEventQueue(0), getEventQueue(1));
         else movePartition(true);
     }
-    if (mode != "fenced")
-      for (unsigned i = 0; i < buffers.size(); ++i)
+    // Fenced mode stages cut messages too and delivers them at the same fence
+    // ticks and in the same source order as thread mode: it is the thread
+    // schedule replayed on one host thread, so the two are identical.
+    for (unsigned i = 0; i < buffers.size(); ++i)
         buffers[i]->setSplitEnqueue([this, i](MsgPtr message, Tick issued, Tick latency,
                 bool random, bool warmup, bool bypass) {
             capture(i, std::move(message), issued, latency, random, warmup, bypass);
@@ -590,9 +598,11 @@ void SplitRubyThreadBridge::capture(unsigned channel, MsgPtr message, Tick issue
         auto value = decode(frame);
         buffers[channel]->enqueue(value, issued, latency, false, false, bypass, true);
     } else {
-        fatal_if(curEventQueue() != getEventQueue(source), "Thread produced unowned Ruby message");
+        fatal_if(mode == "thread" && curEventQueue() != getEventQueue(source),
+                 "Thread produced unowned Ruby message");
         fatal_if(pending[source].size() >= 16384, "Thread bridge batch exceeded bound");
         pending[source].push_back(std::move(frame));
+        if (mode == "fenced") armDispatcher();
     }
     ++sent[source];
 }
@@ -734,8 +744,7 @@ void SplitRubyThreadBridge::deactivate()
         }
         PartitionParticipant::endAllWhileStopped();
     }
-    if (mode != "fenced")
-        for (auto *buffer : buffers) buffer->clearSplitEnqueueWhileStopped();
+    for (auto *buffer : buffers) buffer->clearSplitEnqueueWhileStopped();
     active = false;
     materializeCalls();
     if (!materializedEvents && drainState() == DrainState::Draining)
