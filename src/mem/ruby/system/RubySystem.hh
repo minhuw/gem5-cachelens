@@ -44,6 +44,7 @@
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 #include "mem/ruby/slicc_interface/ProtocolInfo.hh"
 #include "mem/ruby/system/CacheRecorder.hh"
+#include "mem/ruby/system/RubyDmaProbe.hh"
 #include "params/RubySystem.hh"
 #include "sim/clocked_object.hh"
 
@@ -71,6 +72,7 @@ class RubySystem : public ClockedObject
     // config accessors
     int getRandomization() { return m_randomization; }
     uint32_t getBlockSizeBytes() { return m_block_size_bytes; }
+    RubyDmaProbe *getDmaProbe() const { return m_dma_probe; }
     uint32_t getBlockSizeBits() { return m_block_size_bits; }
     uint32_t getMemorySizeBits() { return m_memory_size_bits; }
     bool getWarmupEnabled() { return m_warmup_enabled; }
@@ -171,6 +173,7 @@ class RubySystem : public ClockedObject
   public:
     Profiler* m_profiler;
     CacheRecorder* m_cache_recorder;
+    RubyDmaProbe *m_dma_probe;
     std::vector<std::map<uint32_t, AbstractController *> > m_abstract_controls;
     std::map<MachineType, uint32_t> m_num_controllers;
 

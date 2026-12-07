@@ -255,6 +255,10 @@ class RubyPort : public ClockedObject
     std::vector<MemResponsePort *> retryList;
 
     bool m_isCPUSequencer;
+    // W probe: this port's writes start line clocks (device DMA), or its
+    // requests end them (CPU).
+    RubyDmaProbe *m_dma_probe;
+    bool m_dma_probe_device;
 };
 
 } // namespace ruby

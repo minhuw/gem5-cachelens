@@ -70,7 +70,9 @@ RubyPort::RubyPort(const Params &p)
                    p.ruby_system->getAccessBackingStore(), -1,
                    p.no_retry_on_stall),
       gotAddrRanges(p.port_interrupt_out_port_connection_count),
-      m_isCPUSequencer(p.is_cpu_sequencer)
+      m_isCPUSequencer(p.is_cpu_sequencer),
+      m_dma_probe(p.ruby_system->getDmaProbe()),
+      m_dma_probe_device(p.dma_probe_device)
 {
     assert(m_version != -1);
 
@@ -313,6 +315,12 @@ RubyPort::MemResponsePort::recvTimingReq(PacketPtr pkt)
     // route the response
     pkt->pushSenderState(new SenderState(this));
 
+    bool probe = owner.m_dma_probe && !owner.m_dma_probe_device &&
+        pkt->cmd != MemCmd::MemSyncReq && !pkt->req->hasNoAddr();
+    Addr probe_addr = probe ? pkt->getAddr() : 0;
+    unsigned probe_size = probe ? pkt->getSize() : 0;
+    bool probe_store = pkt->isWrite();
+
     // Submit the ruby request
     RequestStatus requestStatus = owner.makeRequest(pkt);
 
@@ -320,6 +328,10 @@ RubyPort::MemResponsePort::recvTimingReq(PacketPtr pkt)
     // Otherwise, we need to tell the port to retry at a later point
     // and return false.
     if (requestStatus == RequestStatus_Issued) {
+        if (probe) {
+            owner.m_dma_probe->cpuAccess(probe_addr, probe_size, probe_store,
+                                         owner.m_version);
+        }
         DPRINTF(RubyPort, "Request %s 0x%x issued\n", pkt->cmdString(),
                 pkt->getAddr());
         return true;
@@ -494,6 +506,13 @@ RubyPort::ruby_hit_callback(PacketPtr pkt)
         system->isDeviceMemAddr(pkt) ||
         pkt->req->hasNoAddr());
     assert(pkt->isRequest());
+
+    if (m_dma_probe && m_dma_probe_device) {
+        if (pkt->isWrite())
+            m_dma_probe->dmaWrite(pkt->getAddr(), pkt->getSize());
+        else if (pkt->isRead())
+            m_dma_probe->dmaRead(pkt->getAddr(), pkt->getSize());
+    }
 
     // First we must retrieve the request port from the sender State
     RubyPort::SenderState *senderState =

@@ -88,6 +88,11 @@ class RubyPort(ClockedObject):
     support_data_reqs = Param.Bool(True, "data cache requests supported")
     support_inst_reqs = Param.Bool(True, "inst cache requests supported")
     is_cpu_sequencer = Param.Bool(True, "connected to a cpu")
+    dma_probe_device = Param.Bool(
+        False,
+        "requests are device DMA: the RubySystem dma_probe records their "
+        "writes; otherwise it samples their first access to such lines",
+    )
 
 
 class RubyPortProxy(RubyPort):
@@ -156,6 +161,7 @@ class DMASequencer(RubyPort):
     cxx_class = "gem5::ruby::DMASequencer"
 
     max_outstanding_requests = Param.Int(64, "max outstanding requests")
+    dma_probe_device = True
     supports_masked_writes = Param.Bool(
         False,
         "connected Ruby protocol preserves and applies DMA write masks",

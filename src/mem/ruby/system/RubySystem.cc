@@ -76,7 +76,8 @@ namespace ruby
 
 RubySystem::RubySystem(const Params &p)
     : ClockedObject(p), m_access_backing_store(p.access_backing_store),
-      m_cache_trace_warmup(p.cache_trace_warmup), m_cache_recorder(NULL)
+      m_cache_trace_warmup(p.cache_trace_warmup), m_cache_recorder(NULL),
+      m_dma_probe(p.dma_probe)
 {
     m_randomization = p.randomization;
 

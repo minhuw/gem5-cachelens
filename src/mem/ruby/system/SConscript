@@ -46,6 +46,7 @@ if not env['CONF']['RUBY']:
 if env['CONF']['BUILD_GPU']:
     SimObject('GPUCoalescer.py', sim_objects=['RubyGPUCoalescer'])
 SimObject('RubySystem.py', sim_objects=['RubySystem'])
+SimObject('RubyDmaProbe.py', sim_objects=['RubyDmaProbe'])
 SimObject('Sequencer.py', sim_objects=[
     'RubyPort', 'RubyPortProxy', 'RubySequencer', 'RubyHTMSequencer',
     'DMASequencer'])
@@ -56,6 +57,9 @@ if env['CONF']['BUILD_GPU']:
 Source('CacheRecorder.cc')
 Source('DMASequencer.cc')
 GTest('dma_sequencer.test', 'dma_sequencer.test.cc')
+Source('DmaFirstTouch.cc')
+Source('RubyDmaProbe.cc')
+GTest('dma_first_touch.test', 'dma_first_touch.test.cc', 'DmaFirstTouch.cc')
 if env['CONF']['BUILD_GPU']:
     Source('GPUCoalescer.cc')
 Source('HTMSequencer.cc')

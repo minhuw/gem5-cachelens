@@ -49,6 +49,9 @@ class RubySystem(ClockedObject):
     )
 
     phys_mem = Param.SimpleMemory(NULL, "")
+    dma_probe = Param.RubyDmaProbe(
+        NULL, "DMA write to first CPU access probe (W)"
+    )
     system = Param.System(Parent.any, "system object")
 
     access_backing_store = Param.Bool(

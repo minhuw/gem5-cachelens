@@ -830,6 +830,7 @@ class CacheLensCHIHierarchy(AbstractRubyCacheHierarchy):
                 in_ports=port,
                 dcache=NULL,
                 ruby_system=self.ruby_system,
+                dma_probe_device=True,
             )
             controller.ruby_system = self.ruby_system
             controller.sequencer.ruby_system = self.ruby_system
