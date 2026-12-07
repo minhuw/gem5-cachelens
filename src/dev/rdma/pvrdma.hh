@@ -13,6 +13,7 @@
 #include <memory>
 #include <vector>
 
+#include "base/output.hh"
 #include "base/statistics.hh"
 #include "dev/net/etherint.hh"
 #include "dev/pci/device.hh"
@@ -2990,6 +2991,14 @@ class Pvrdma : public PciDevice
     const uint32_t rxBufferSegments;
     const uint32_t ackCoalesceSegments;
     const uint32_t rqPrefetch;
+
+    // ring_trace rows (the i40e SIMBRICKS_I40E_RING_TRACE columns): T when
+    // the device observes a new RQ producer index (head: next WQE it
+    // assigns), R when the last segment of a message is placed into its
+    // RECV buffer (index: WQE, buffer: physical address, bytes: message).
+    OutputStream *ringTrace = nullptr;
+    void ringTraceRow(char event, uint32_t qp, uint32_t index, uint32_t head,
+                      uint32_t len, uint64_t buffer, uint64_t bytes);
 
     // CQ writer, one per CQ handle: batches queued records into one ring
     // read, contiguous CQE writes, then one producer publication.

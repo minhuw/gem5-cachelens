@@ -53,3 +53,8 @@ class Pvrdma(PciDevice):
         512, "Accepted receive segments awaiting placement; more are dropped"
     )
     rq_prefetch = Param.Unsigned(4, "RQ WQEs fetched ahead per QP")
+    ring_trace = Param.String(
+        "",
+        "CSV in the output directory of RQ producer observations and "
+        "RECV buffer writes ('' = none)",
+    )

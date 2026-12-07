@@ -236,6 +236,13 @@ Pvrdma::Pvrdma(const Params &p)
       queueDmaEvent([this] { queueDmaDone(); }, name() + ".queueDma"),
       datapathEvent([this] { runDatapath(); }, name() + ".datapath")
 {
+    if (!p.ring_trace.empty()) {
+        ringTrace = simout.create(p.ring_trace, false, true);
+        fatal_if(!ringTrace, "%s: cannot create %s", name(), p.ring_trace);
+        *ringTrace->stream() << "timestamp_ps,event,queue_id,index,head,len,"
+                                "buffer_address,bytes\n";
+        registerExitCallback([this] { ringTrace->stream()->flush(); });
+    }
     fatal_if(!transportWindowSegments ||
                  transportWindowSegments >= pvrdma::PsnHalfRange,
              "PVRDMA transport_window_segments must be in [1, %u]",
@@ -632,10 +639,15 @@ Pvrdma::queueDmaDone()
         if (accepted && delta) {
             sampleQueueOccupancy();
             stored_producer = producer;
-            if (queueDma.kind == pvrdma::QueueKind::Sq)
+            if (queueDma.kind == pvrdma::QueueKind::Sq) {
                 queueStats.sqPosted += delta;
-            else
+            } else {
                 queueStats.rqPosted += delta;
+                const auto &rs = responders[queueDma.handle];
+                ringTraceRow('T', queueDma.handle, producer,
+                             rs.synced ? rs.assignHead : consumer,
+                             qp.capabilities.maxRecvWr, 0, 0);
+            }
         }
     }
 
@@ -2370,6 +2382,15 @@ Pvrdma::placeSegments(uint32_t handle)
             continue;
         }
         size_t chunk = 0, chunk_offset = 0;
+        if (segment.last && ringTrace) {
+            panic_if(!pvrdma::leaseRange(entry->lease, 0, 1, chunk,
+                                         chunk_offset),
+                     "PVRDMA RQ lease does not cover its start");
+            ringTraceRow('R', handle, entry->consumer, rs.assignHead,
+                         qp.capabilities.maxRecvWr,
+                         entry->lease.chunks[chunk].address + chunk_offset,
+                         segment.offset + segment.length);
+        }
         panic_if(!pvrdma::leaseRange(entry->lease, segment.offset,
                                      segment.length, chunk, chunk_offset),
                  "PVRDMA RQ lease does not cover segment");
@@ -2388,6 +2409,17 @@ Pvrdma::placeSegments(uint32_t handle)
             chunk_offset = 0;
         }
     }
+}
+
+void
+Pvrdma::ringTraceRow(char event, uint32_t qp, uint32_t index, uint32_t head,
+                     uint32_t len, uint64_t buffer, uint64_t bytes)
+{
+    if (!ringTrace)
+        return;
+    *ringTrace->stream() << curTick() << ',' << event << ',' << qp << ','
+                         << index << ',' << head << ',' << len << ','
+                         << buffer << ',' << bytes << '\n';
 }
 
 void
