@@ -158,6 +158,34 @@ class SimObject : public EventManager, public Serializable, public Drainable,
     /** Manager coordinates hooking up probe points with listeners. */
     ProbeManager *probeManager;
 
+  public:
+    /**
+     * A non-SimObject EventManager owned by this object (a DRAM rank, an RTC,
+     * an adapter's sync engine, ...). It copied an event queue at construction
+     * and schedules on it; a partition move that changes queues
+     * (SplitRubyThreadBridge) must carry it, and its pending events, to the
+     * queue of anchor: normally this object, for an outgoing port manager the
+     * object on the far side.
+     */
+    struct OwnedEventManager
+    {
+        EventManager *manager;
+        const SimObject *anchor;
+    };
+    void
+    adoptEventManager(EventManager *manager, const SimObject *anchor = nullptr)
+    {
+        ownedManagers.push_back({manager, anchor ? anchor : this});
+    }
+    const std::vector<OwnedEventManager> &
+    ownedEventManagers() const
+    {
+        return ownedManagers;
+    }
+
+  private:
+    std::vector<OwnedEventManager> ownedManagers;
+
   protected:
     /**
      * Cached copy of the object parameters.

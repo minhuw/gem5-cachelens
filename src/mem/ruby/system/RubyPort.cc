@@ -73,6 +73,9 @@ RubyPort::RubyPort(const Params &p)
       m_isCPUSequencer(p.is_cpu_sequencer)
 {
     assert(m_version != -1);
+    // These send toward the I/O side, the board's queue, wherever the port is.
+    adoptEventManager(memRequestPort.outgoingManager(), system);
+    adoptEventManager(pioResponsePort.outgoingManager(), system);
 
     // create the response ports based on the number of connected ports
     for (size_t i = 0; i < p.port_in_ports_connection_count; ++i) {

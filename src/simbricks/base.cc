@@ -46,6 +46,7 @@ Adapter::Adapter(SimObject &parent, bool sync_)
                    false, 0),
       pool(nullptr)
 {
+    parent.adoptEventManager(this);
 }
 
 Adapter::~Adapter()

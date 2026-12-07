@@ -10,6 +10,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <tuple>
 #include "sim/partition_participant.hh"
 #include "base/logging.hh"
@@ -320,10 +321,29 @@ void SplitRubyThreadBridge::beginWhileStopped()
                  "Partition manager %s has the wrong queue", managers[i]->name());
         owners.emplace_back(managers[i], managers[i]->name());
     }
+    for (const auto &[manager, role] : ownedManagers())
+        fatal_if(manager->eventQueue() != getEventQueue(role),
+                 "An owned event manager did not follow its anchor's queue");
     for (unsigned q = 0; q < queueCount; ++q)
         getEventQueue(q)->verifyManagerOwnershipWhileStopped(owners);
     std::cout << "SPLIT_OWNERSHIP_PASS managers=" << managers.size()
               << " queues=" << queueCount << std::endl;
+}
+
+std::vector<std::pair<EventManager *, int>>
+SplitRubyThreadBridge::ownedManagers() const
+{
+    // Non-SimObject event managers of moved objects (DRAM ranks, RTC/PIT,
+    // SimBricks adapters, outgoing Ruby port managers) follow their anchor.
+    std::unordered_map<const SimObject *, int> role;
+    for (unsigned i = 0; i < managers.size(); ++i) role[managers[i]] = managerRoles[i];
+    std::vector<std::pair<EventManager *, int>> result;
+    for (auto *manager : managers)
+        for (const auto &owned : manager->ownedEventManagers()) {
+            auto it = role.find(owned.anchor);
+            result.emplace_back(owned.manager, it == role.end() ? 0 : it->second);
+        }
+    return result;
 }
 
 void SplitRubyThreadBridge::movePartition(bool activate)
@@ -334,6 +354,8 @@ void SplitRubyThreadBridge::movePartition(bool activate)
                  "Invalid manager role");
         if (managerRoles[i]) moves.emplace_back(managers[i], getEventQueue(activate ? managerRoles[i] : 0));
     }
+    for (const auto &[manager, role] : ownedManagers())
+        if (role) moves.emplace_back(manager, getEventQueue(activate ? role : 0));
     // New partitions include all controller/router descendants in managers.
     for (unsigned source = 0; source < queueCount; ++source) {
         std::vector<std::pair<EventManager *, EventQueue *>> local;
