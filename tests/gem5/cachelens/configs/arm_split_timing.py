@@ -20,7 +20,7 @@ from gem5.components.processors.simple_processor import SimpleProcessor
 from gem5.isas import ISA
 from gem5.prebuilt.cachelens.board import CacheLensArmBoard
 from gem5.prebuilt.cachelens.cache_hierarchy import CacheLensCHIHierarchy
-from gem5.prebuilt.cachelens.split_partition import attach_chi
+from gem5.prebuilt.cachelens.split_partition import attach
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_split_timing_image import SIZE, SOURCE_SHA256, WORDS
@@ -28,7 +28,14 @@ from arm_split_timing_image import SIZE, SOURCE_SHA256, WORDS
 parser = argparse.ArgumentParser()
 parser.add_argument('--mode', choices=('native', 'fenced', 'thread'), required=True)
 parser.add_argument('--partition-timing', action='store_true')
-parser.add_argument('--layout', choices=('hnf1', 'hnf2', 'cpu3-control-hnf1', 'cpu3-control-hnf2'), default='hnf1')
+# Named layouts: CPU index -> queue, and the queues the HNFs spread over.
+LAYOUTS = {
+    'hnf1': dict(cpus={}, llc_queues=[1]),
+    'hnf2': dict(cpus={}, llc_queues=[1, 2]),
+    'cpu3-control-hnf1': dict(cpus={1: 1, 2: 2, 3: 3, 0: 4}, llc_queues=[5]),
+    'cpu3-control-hnf2': dict(cpus={1: 1, 2: 2, 3: 3, 0: 4}, llc_queues=[5, 6]),
+}
+parser.add_argument('--layout', choices=tuple(LAYOUTS), default='hnf1')
 parser.add_argument('--ticks', type=int, default=100_000_000)
 parser.add_argument('--deactivate-at', type=int, default=0)
 parser.add_argument('--quantum', type=int, default=1000)
@@ -70,7 +77,7 @@ if args.probe:
     assert args.partition_timing and args.ticks >= 81_000_000
     board.timing_probe = ArmPartitionTimingProbe(
         system=board, gic=board.realview.gic, timer=board.realview.generic_timer)
-meta = attach_chi(root, board, args.mode, args.layout, quantum=args.quantum)
+meta = attach(root, board, args.mode, **LAYOUTS[args.layout], quantum=args.quantum)
 (out / 'split.json').write_text(json.dumps(meta, indent=2) + '\n')
 m5.instantiate()
 board._post_instantiate()
