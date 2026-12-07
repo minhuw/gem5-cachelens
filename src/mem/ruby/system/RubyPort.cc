@@ -148,7 +148,8 @@ RubyPort::PioRequestPort::PioRequestPort(const std::string &_name,
 RubyPort::PioResponsePort::PioResponsePort(const std::string &_name,
                                            RubyPort& _port)
     : QueuedResponsePort(_name, queue), owner{_port},
-      responseManager(_port.eventQueue()), queue(responseManager, *this)
+      responseManager(_port.eventQueue()), queue(responseManager, *this),
+      wire(TimingFenceDomain::RubyPioWire, _name + ".wire")
 {
     DPRINTF(RubyPort, "Created response pioport on sequencer %s\n", _name);
 }
@@ -224,15 +225,23 @@ bool RubyPort::MemRequestPort::recvTimingResp(PacketPtr pkt)
 bool
 RubyPort::PioResponsePort::recvTimingReq(PacketPtr pkt)
 {
-    std::unique_ptr<EventQueue::ScopedMigration> handoff;
-    if (SplitRubyThreadBridge::isActive() && owner.eventQueue() != curEventQueue()) {
-        fatal_if(!SplitRubyThreadBridge::safeHandoffContext(),
-                 "Unsupported zero-lookahead external APIC request outside rendezvous: "
-                 "tick=%llu owner=%s source=%s address=%#x", curTick(), owner.name(),
-                 curEventQueue()->name(), pkt->getAddr());
-        handoff = std::make_unique<EventQueue::ScopedMigration>(owner.eventQueue());
+    if (owner.system->partitionTiming) {
+        // The wire is this request's lookahead into a CPU partition; it
+        // applies in serial runs too, so both see the same timing.
+        crossDomainCall(wire, owner, curTick() + owner.system->partitionWireLatency,
+                        [this, pkt] { forward(pkt); });
+        return true;
     }
+    fatal_if(SplitRubyThreadBridge::isActive() && owner.eventQueue() != curEventQueue(),
+             "%s: a request into a CPU partition (%#x) needs System.partition_timing",
+             owner.name(), pkt->getAddr());
+    forward(pkt);
+    return true;
+}
 
+void
+RubyPort::PioResponsePort::forward(PacketPtr pkt)
+{
     for (size_t i = 0; i < owner.request_ports.size(); ++i) {
         AddrRangeList l = owner.request_ports[i]->getAddrRanges();
         for (auto it = l.begin(); it != l.end(); ++it) {
@@ -242,7 +251,7 @@ RubyPort::PioResponsePort::recvTimingReq(PacketPtr pkt)
                 [[maybe_unused]] bool success =
                     owner.request_ports[i]->sendTimingReq(pkt);
                 assert(success);
-                return true;
+                return;
             }
         }
     }

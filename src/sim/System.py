@@ -148,6 +148,12 @@ class System(SimObject):
         False, "Supports multi-threaded CPUs? Impacts Thread/Context IDs"
     )
 
+    # Thread partitions (SplitRubyThreadBridge) need lookahead between each
+    # CPU's interrupt controller and the shared interrupt/IO devices; these
+    # wires model it in serial and partitioned runs alike.
+    partition_timing = Param.Bool(False, "Model deterministic CPU/shared-device wires")
+    partition_wire_latency = Param.Latency("1ns", "CPU/shared-device wire latency (at least 1ns)")
+
     # Dynamic voltage and frequency handler for the system, disabled by default
     # Provide list of domains that need to be controlled by the handler
     dvfs_handler = DVFSHandler()
