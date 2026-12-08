@@ -758,6 +758,12 @@ void SplitRubyThreadBridge::deactivate()
             if (spinWaitRequested) Barrier::useSpinForNewBarriers(false);
             for (auto &manager : testManagers)
                 manager->setEventQueueWhileStopped(getEventQueue(0));
+            // Worker queues keep running after deactivation: anything left
+            // there would run beside queue 0 instead of in its order.
+            for (unsigned q = 1; q < queueCount; ++q)
+                for (const Event *event : getEventQueue(q)->localEventsWhileStopped())
+                    fatal("Event %s at %d stranded on queue %d at deactivation",
+                          event->name(), event->when(), q);
         } else {
             restackPartition();
         }

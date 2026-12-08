@@ -902,6 +902,9 @@ class EventQueue
     size_t restackManagedEventsWhileStopped(
         const std::vector<EventManager *> &managers);
 
+    /** Pending non-global events in service order (stopped queues only). */
+    std::vector<const Event *> localEventsWhileStopped() const;
+
     // Audit the actual scheduled-event lists after stopped ownership changes.
     // Names only reject untracked events; they never infer migration ownership.
     void verifyManagerOwnershipWhileStopped(
@@ -1237,6 +1240,17 @@ EventQueue::restackManagedEventsWhileStopped(
         insert(*it);
     }
     return pending.size();
+}
+
+inline std::vector<const Event *>
+EventQueue::localEventsWhileStopped() const
+{
+    fatal_if(inParallelMode, "Event audit requires stopped queues");
+    std::vector<const Event *> events;
+    for (Event *bin = head; bin; bin = bin->nextBin)
+        for (Event *event = bin; event; event = event->nextInBin)
+            if (!event->globalEvent()) events.push_back(event);
+    return events;
 }
 
 /**
