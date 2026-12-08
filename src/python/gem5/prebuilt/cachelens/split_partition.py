@@ -21,7 +21,9 @@ first ``m5.simulate``) or follow a consumed workbegin exit.
 Fenced mode keeps one event queue but stages cut-link messages and IO
 crossings exactly as thread mode does, delivering them at the same fence ticks
 in the same canonical order: it is the thread schedule on one host thread, and
-a fenced and a thread run of the same layout are identical.
+a fenced and a thread run of the same layout are meant to be identical. They
+are for the DPDK and RDMA cells; paired Linux runs (SimBricks NICs on both
+boards) still diverge a few ms after activation, cause not yet found.
 
 Only message transport differs by protocol: MESI_Three_Level crosses through
 its checked wire codec, CHI (no codec) through shared-process value clones.
