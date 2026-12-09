@@ -342,7 +342,7 @@ SimpleIndirectPredictor::recordTarget(ThreadID tid, InstSeqNum sn,
             sn, history->pcAddr, history->set_index, target);
 
     // Did not find entry, random replacement
-    auto &way = iset[rand() % numWays];
+    auto &way = iset[rng->random<unsigned>(0, numWays - 1)];
     way.tag = history->tag;
     set(way.target, target);
 }

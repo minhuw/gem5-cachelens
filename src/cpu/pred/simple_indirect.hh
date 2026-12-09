@@ -41,6 +41,7 @@
 
 #include <deque>
 
+#include "base/random.hh"
 #include "base/statistics.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/pred/indirect.hh"
@@ -93,6 +94,10 @@ class SimpleIndirectPredictor : public IndirectPredictor
     };
 
     std::vector<std::vector<IPredEntry> > targetCache;
+
+    /** Victim choice for target allocation. Per predictor, unlike rand(),
+     * so it does not depend on how other cores' event queues interleave. */
+    Random::RandomPtr rng = Random::genRandom();
 
 
 
