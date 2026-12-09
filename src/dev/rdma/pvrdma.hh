@@ -2994,8 +2994,9 @@ class Pvrdma : public PciDevice
 
     // ring_trace rows (the i40e SIMBRICKS_I40E_RING_TRACE columns): T when
     // the device observes a new RQ producer index (head: next WQE it
-    // assigns), R when the last segment of a message is placed into its
-    // RECV buffer (index: WQE, buffer: physical address, bytes: message).
+    // assigns), R when the first segment of a message is placed into its
+    // RECV buffer, before any of its DMA writes, like the i40e R row
+    // (index: WQE, buffer: physical address, bytes: RECV buffer length).
     OutputStream *ringTrace = nullptr;
     void ringTraceRow(char event, uint32_t qp, uint32_t index, uint32_t head,
                       uint32_t len, uint64_t buffer, uint64_t bytes);

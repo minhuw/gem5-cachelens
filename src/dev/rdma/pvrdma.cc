@@ -2382,14 +2382,14 @@ Pvrdma::placeSegments(uint32_t handle)
             continue;
         }
         size_t chunk = 0, chunk_offset = 0;
-        if (segment.last && ringTrace) {
+        if (!segment.offset && ringTrace) {
             panic_if(!pvrdma::leaseRange(entry->lease, 0, 1, chunk,
                                          chunk_offset),
                      "PVRDMA RQ lease does not cover its start");
             ringTraceRow('R', handle, entry->consumer, rs.assignHead,
                          qp.capabilities.maxRecvWr,
                          entry->lease.chunks[chunk].address + chunk_offset,
-                         segment.offset + segment.length);
+                         entry->wqe.length);
         }
         panic_if(!pvrdma::leaseRange(entry->lease, segment.offset,
                                      segment.length, chunk, chunk_offset),
