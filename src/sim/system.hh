@@ -311,6 +311,10 @@ class System : public SimObject, public PCEventScope
 
     const bool multiThread;
 
+    // System.partition_timing / partition_wire_latency.
+    const bool partitionTiming;
+    const Tick partitionWireLatency;
+
     using SimObject::schedule;
 
     bool schedule(PCEvent *event) override;

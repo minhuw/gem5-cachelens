@@ -87,6 +87,7 @@ class Cmos : public BasicPioDevice
     {
         memset(regs, 0, numRegs * sizeof(uint8_t));
         address = 0;
+        adoptEventManager(&rtc);
     }
 
     Port &

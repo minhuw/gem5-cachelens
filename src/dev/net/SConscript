@@ -41,7 +41,7 @@
 Import('*')
 
 SimObject('Ethernet.py', sim_objects=[
-    'EtherLink', 'DistEtherLink', 'EtherBus', 'EtherSwitch', 'EtherTapBase',
+    'EtherLink', 'SplitEtherLink', 'DistEtherLink', 'EtherBus', 'EtherSwitch', 'EtherTapBase',
     'EtherTapStub', 'EtherDump', 'EtherDevice', 'IGbE', 'EtherDevBase',
     'NSGigE', 'Sinic'] +
     (['EtherTap'] if env['CONF']['HAVE_TUNTAP'] else []))
@@ -54,6 +54,7 @@ Source('etherdevice.cc')
 Source('etherdump.cc')
 Source('etherint.cc')
 Source('etherlink.cc')
+Source('split_etherlink.cc')
 Source('etherpkt.cc')
 Source('ethertap.cc')
 

@@ -10,6 +10,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <tuple>
 #include "sim/partition_participant.hh"
 #include "base/logging.hh"
@@ -43,7 +44,7 @@ class SplitRubyThreadBridge::Fence : public BaseGlobalEventTemplate<Fence>
     uint64_t traceSamples = 0, spreadSum = 0, spreadMax = 0;
     uint64_t latestTies = 0;
     struct ArrivalSample { uint64_t lag = 0; bool latest = false; };
-    std::array<ArrivalSample, 8> arrivalSample{};
+    std::array<ArrivalSample, 16> arrivalSample{};
 
     static uint64_t hostNs()
     {
@@ -238,7 +239,8 @@ class SplitRubyThreadBridge::Fence : public BaseGlobalEventTemplate<Fence>
 };
 
 SplitRubyThreadBridge::SplitRubyThreadBridge(const Params &p)
-    : SimObject(p), ruby(p.ruby_system), controlCpu(p.control_cpu), mode(p.mode),
+    : SimObject(p), ruby(p.ruby_system), bufferRubies(p.buffer_ruby_systems),
+      controlCpu(p.control_cpu), mode(p.mode),
       spinWaitRequested(p.spin_wait), fuseSync(p.fuse_sync),
       mailboxFence(p.mailbox_fence), fenceLeader(p.fence_leader),
       syncTraceStride(p.sync_trace_stride), quantum(p.quantum),
@@ -258,11 +260,21 @@ SplitRubyThreadBridge::SplitRubyThreadBridge(const Params &p)
              "Mailbox fence requires thread+spin_wait+fuse_sync");
     fatal_if(mailboxFence && fenceLeader >= queueCount, "Invalid mailbox fence leader");
     fatal_if(syncTraceStride && mode != "thread", "Sync tracing requires thread mode");
-    fatal_if(!quantum || buffers.empty() || buffers.size() != sources.size() ||
-             buffers.size() != destinations.size() || controllers.empty() ||
-             controllers.size() != routers.size() || queueCount < 2 || queueCount > 8 ||
+    // Explicit managers may partition whole systems with no Ruby cut (their
+    // only crossings are timed handoffs such as a SplitEtherLink).
+    fatal_if(!quantum || (managers.empty() && (buffers.empty() || controllers.empty())) ||
+             buffers.size() != sources.size() ||
+             buffers.size() != destinations.size() ||
+             controllers.size() != routers.size() || queueCount < 2 || queueCount > 16 ||
              managers.size() != managerRoles.size() ||
              (!routerRoles.empty() && routerRoles.size() != routers.size()), "Invalid thread partition");
+    fatal_if(!bufferRubies.empty() && bufferRubies.size() != buffers.size(),
+             "Invalid cut buffer Ruby owners");
+    for (auto *owner : bufferRubies)
+        fatal_if(!split::supportsProtocol(owner) || owner->getBlockSizeBytes() != 64 ||
+                 owner->getRandomization() || owner->clockPeriod() != ruby->clockPeriod(),
+                 "Cut buffer Ruby systems must match the bridge's protocol, line, clock "
+                 "and determinism");
     fatal_if(!split::supportsProtocol(ruby) || ruby->getBlockSizeBytes() != 64,
              "Thread bridge requires 64-byte lines and MESI_Three_Level or CHI "
              "(Ruby protocol: %s)", ruby->getProtocolInfo().getName());
@@ -309,10 +321,44 @@ void SplitRubyThreadBridge::beginWhileStopped()
                  "Partition manager %s has the wrong queue", managers[i]->name());
         owners.emplace_back(managers[i], managers[i]->name());
     }
+    for (const auto &[manager, role] : ownedManagers())
+        fatal_if(manager->eventQueue() != getEventQueue(role),
+                 "An owned event manager did not follow its anchor's queue");
     for (unsigned q = 0; q < queueCount; ++q)
         getEventQueue(q)->verifyManagerOwnershipWhileStopped(owners);
     std::cout << "SPLIT_OWNERSHIP_PASS managers=" << managers.size()
               << " queues=" << queueCount << std::endl;
+}
+
+std::vector<std::pair<EventManager *, int>>
+SplitRubyThreadBridge::ownedManagers() const
+{
+    // Non-SimObject event managers of moved objects (DRAM ranks, RTC/PIT,
+    // SimBricks adapters, outgoing Ruby port managers) follow their anchor.
+    std::unordered_map<const SimObject *, int> role;
+    for (unsigned i = 0; i < managers.size(); ++i) role[managers[i]] = managerRoles[i];
+    std::vector<std::pair<EventManager *, int>> result;
+    for (auto *manager : managers)
+        for (const auto &owned : manager->ownedEventManagers()) {
+            auto it = role.find(owned.anchor);
+            result.emplace_back(owned.manager, it == role.end() ? 0 : it->second);
+        }
+    return result;
+}
+
+void SplitRubyThreadBridge::restackPartition()
+{
+    // Fenced mode keeps every role on queue 0, interleaved in insertion
+    // order. Thread demotion moves each role's pending events back to queue
+    // 0 on top of each same-tick bin, role 1 first (movePartition(false));
+    // replay that order so fenced and thread stay identical after deactivation.
+    std::vector<std::vector<EventManager *>> byRole(queueCount);
+    for (unsigned i = 0; i < managers.size(); ++i)
+        if (managerRoles[i]) byRole.at(managerRoles[i]).push_back(managers[i]);
+    for (const auto &[manager, role] : ownedManagers())
+        if (role) byRole.at(role).push_back(manager);
+    for (unsigned role = 1; role < queueCount; ++role)
+        curEventQueue()->restackManagedEventsWhileStopped(byRole[role]);
 }
 
 void SplitRubyThreadBridge::movePartition(bool activate)
@@ -323,6 +369,8 @@ void SplitRubyThreadBridge::movePartition(bool activate)
                  "Invalid manager role");
         if (managerRoles[i]) moves.emplace_back(managers[i], getEventQueue(activate ? managerRoles[i] : 0));
     }
+    for (const auto &[manager, role] : ownedManagers())
+        if (role) moves.emplace_back(manager, getEventQueue(activate ? role : 0));
     // New partitions include all controller/router descendants in managers.
     for (unsigned source = 0; source < queueCount; ++source) {
         std::vector<std::pair<EventManager *, EventQueue *>> local;
@@ -361,6 +409,12 @@ void SplitRubyThreadBridge::armDispatcher()
     Tick next = MaxTick;
     for (const auto &batch : calls)
         for (const auto &call : batch) next = std::min(next, call.when);
+    // Staged Ruby messages wait for the next lattice fence, as in thread mode.
+    for (const auto &batch : pending)
+        if (!batch.empty()) {
+            next = std::min(next, activation + ((curTick() - activation) / quantum + 1) * quantum);
+            break;
+        }
     if (next == MaxTick) return;
     fatal_if(next < curTick(), "Late serial dispatcher deadline");
     if (!dispatcher.scheduled()) schedule(dispatcher, next);
@@ -501,8 +555,10 @@ void SplitRubyThreadBridge::activate()
         if (managers.empty()) moveIsland(getEventQueue(0), getEventQueue(1));
         else movePartition(true);
     }
-    if (mode != "fenced")
-      for (unsigned i = 0; i < buffers.size(); ++i)
+    // Fenced mode stages cut messages too and delivers them at the same fence
+    // ticks and in the same source order as thread mode: it is the thread
+    // schedule replayed on one host thread, so the two are identical.
+    for (unsigned i = 0; i < buffers.size(); ++i)
         buffers[i]->setSplitEnqueue([this, i](MsgPtr message, Tick issued, Tick latency,
                 bool random, bool warmup, bool bypass) {
             capture(i, std::move(message), issued, latency, random, warmup, bypass);
@@ -557,16 +613,19 @@ void SplitRubyThreadBridge::capture(unsigned channel, MsgPtr message, Tick issue
         auto value = decode(frame);
         buffers[channel]->enqueue(value, issued, latency, false, false, bypass, true);
     } else {
-        fatal_if(curEventQueue() != getEventQueue(source), "Thread produced unowned Ruby message");
+        fatal_if(mode == "thread" && curEventQueue() != getEventQueue(source),
+                 "Thread produced unowned Ruby message");
         fatal_if(pending[source].size() >= 16384, "Thread bridge batch exceeded bound");
         pending[source].push_back(std::move(frame));
+        if (mode == "fenced") armDispatcher();
     }
     ++sent[source];
 }
 
 MsgPtr SplitRubyThreadBridge::decode(const Frame &frame)
 {
-    auto value = valueTransport ? frame.value : split::decode(frame.bytes, ruby);
+    auto value = valueTransport ? frame.value : split::decode(frame.bytes,
+        bufferRubies.empty() ? ruby : bufferRubies[frame.channel]);
     split::attachLocalRequest(*value, {frame.localRequest, frame.localRequestValid});
     return value;
 }
@@ -597,7 +656,9 @@ void SplitRubyThreadBridge::deliver()
                      frame.issued + frame.latency < now, "Late full-system Ruby delivery");
             stagingTicks[frame.channel] += now - frame.issued;
             auto value = decode(frame);
-            EventQueue::ScopedMigration context(getEventQueue(destinations[frame.channel]));
+            // Fenced mode has one queue; getEventQueue() would create more.
+            EventQueue::ScopedMigration context(mode == "thread" ?
+                getEventQueue(destinations[frame.channel]) : curEventQueue());
             buffers[frame.channel]->enqueue(value, frame.issued, frame.latency,
                                             false, false, frame.bypass, true);
         }
@@ -697,11 +758,18 @@ void SplitRubyThreadBridge::deactivate()
             if (spinWaitRequested) Barrier::useSpinForNewBarriers(false);
             for (auto &manager : testManagers)
                 manager->setEventQueueWhileStopped(getEventQueue(0));
+            // Worker queues keep running after deactivation: anything left
+            // there would run beside queue 0 instead of in its order.
+            for (unsigned q = 1; q < queueCount; ++q)
+                for (const Event *event : getEventQueue(q)->localEventsWhileStopped())
+                    fatal("Event %s at %d stranded on queue %d at deactivation",
+                          event->name(), event->when(), q);
+        } else {
+            restackPartition();
         }
         PartitionParticipant::endAllWhileStopped();
     }
-    if (mode != "fenced")
-        for (auto *buffer : buffers) buffer->clearSplitEnqueueWhileStopped();
+    for (auto *buffer : buffers) buffer->clearSplitEnqueueWhileStopped();
     active = false;
     materializeCalls();
     if (!materializedEvents && drainState() == DrainState::Draining)

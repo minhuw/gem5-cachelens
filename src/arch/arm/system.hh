@@ -152,8 +152,6 @@ class ArmSystem : public System, public PartitionParticipant
     ArmSystem(const Params &p);
     void startup() override;
 
-    const bool partitionTiming;
-    const Tick partitionWireLatency;
     struct CpuWires {
         CrossDomainEndpoint sev, tlbi, power;
         explicit CpuWires(const std::string &name)

@@ -335,7 +335,9 @@ class HDLcd: public AmbaDmaDevice
       public:
         PixelPump(HDLcd &p, ClockDomain &pxl_clk, unsigned pixel_chunk)
             : BasePixelPump(p, pxl_clk, pixel_chunk), parent(p)
-        {}
+        {
+            p.adoptEventManager(this);
+        }
 
         void dumpSettings();
 

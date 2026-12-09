@@ -37,7 +37,7 @@ class SpinMailboxFence
     static_assert(sizeof(Epoch) >= 64, "Epochs must not share cache lines");
     const unsigned participants;
     const unsigned coordinator;
-    std::array<Epoch, 8> arrivals;
+    std::array<Epoch, 16> arrivals;
     Epoch completion;
 
     static void pause() noexcept

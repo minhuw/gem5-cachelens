@@ -82,8 +82,6 @@ ArmSystem::ArmSystem(const Params &p)
       _smeVL(p.sme_vl),
       semihosting(p.semihosting),
       release(p.release),
-      partitionTiming(p.partition_timing),
-      partitionWireLatency(p.partition_wire_latency),
       multiProc(p.multi_proc)
 {
     if (p.auto_reset_addr) {

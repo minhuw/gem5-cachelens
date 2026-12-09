@@ -50,6 +50,7 @@
 #include "mem/ruby/protocol/RequestStatus.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "mem/tport.hh"
+#include "sim/cross_domain.hh"
 #include "params/RubyPort.hh"
 #include "sim/clocked_object.hh"
 
@@ -138,6 +139,11 @@ class RubyPort : public ClockedObject
         RubyPort& owner;
         EventManager responseManager;
         RespPacketQueue queue;
+        // Requests from the shared I/O side to the CPU-side interrupt
+        // controller (x86: IOAPIC, MSI and IPI messages, local APIC register
+        // accesses) cross System.partition_wire_latency on this wire.
+        CrossDomainEndpoint wire;
+        void forward(PacketPtr pkt);
 
       public:
         EventManager *outgoingManager() { return &responseManager; }

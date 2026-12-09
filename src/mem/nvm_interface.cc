@@ -94,6 +94,7 @@ NVMInterface::Rank::Rank(const NVMInterfaceParams &_p,
                          int _rank, NVMInterface& _nvm)
     : EventManager(&_nvm), rank(_rank), banks(_p.banks_per_rank)
 {
+    _nvm.adoptEventManager(this);
     for (int b = 0; b < _p.banks_per_rank; b++) {
         banks[b].bank = b;
         // No bank groups; simply assign to bank number

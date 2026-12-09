@@ -223,7 +223,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument(
     "--mode", choices=("serial", "native", "codec", "fenced", "thread"), required=True
 )
-parser.add_argument("--layout", choices=("hnf1", "hnf2", "cpu3-control-hnf1", "cpu3-control-hnf2"), default="hnf1")
+# Named layouts: CPU index -> queue, and the queues the HNFs spread over.
+LAYOUTS = {
+    "hnf1": dict(cpus={}, llc_queues=[1]),
+    "hnf2": dict(cpus={}, llc_queues=[1, 2]),
+    "cpu3-control-hnf1": dict(cpus={1: 1, 2: 2, 3: 3, 0: 4}, llc_queues=[5]),
+    "cpu3-control-hnf2": dict(cpus={1: 1, 2: 2, 3: 3, 0: 4}, llc_queues=[5, 6]),
+}
+parser.add_argument("--layout", choices=tuple(LAYOUTS), default="hnf1")
 parser.add_argument("--cores", type=int, choices=(2, 3, 4), default=4)
 parser.add_argument("--iterations", type=int, default=2000)
 parser.add_argument("--ticks", type=int, default=200_000_000)
@@ -273,13 +280,13 @@ assert root is not None
 
 split = None
 if args.mode != "serial":
-    from gem5.prebuilt.cachelens.split_partition import attach_chi
+    from gem5.prebuilt.cachelens.split_partition import attach
 
-    split = attach_chi(
+    split = attach(
         root,
         board,
         args.mode,
-        args.layout,
+        **LAYOUTS[args.layout],
         quantum=args.quantum,
         spin_wait=args.spin_wait,
     )

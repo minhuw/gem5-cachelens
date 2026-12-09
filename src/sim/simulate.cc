@@ -43,6 +43,9 @@
 #include "sim/simulate.hh"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <thread>
 
 #include "base/logging.hh"
@@ -168,6 +171,22 @@ class SimulatorThreads
 };
 
 static std::unique_ptr<SimulatorThreads> simulatorThreads;
+
+// exit() while the queues run in parallel (a fatal() on any queue) finds the
+// other threads inside their quantum, not at the thread barrier: the static
+// destructors would race them and ~SimulatorThreads would wait for them
+// forever. Flush the logs and leave without either. Python only exits
+// between simulate() calls, with inParallelMode false.
+static void
+exitWhileParallel()
+{
+    if (!inParallelMode)
+        return;
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    std::_Exit(1);
+}
 // Python exit wrappers use nodelete and may outlive later simulate() calls.
 // Promotion happens once; retain its retired limit for the process lifetime.
 static std::vector<GlobalSimLoopExitEvent *> retiredSimulationLimits;
@@ -175,8 +194,8 @@ static std::vector<GlobalSimLoopExitEvent *> retiredSimulationLimits;
 std::vector<EventQueue *>
 addStoppedEventQueues(unsigned count)
 {
-    fatal_if(count < 2 || count > 8,
-             "Queue promotion requires between 2 and 8 total queues");
+    fatal_if(count < 2 || count > 16,
+             "Queue promotion requires between 2 and 16 total queues");
     fatal_if(inParallelMode || numMainEventQueues != 1 ||
              curEventQueue() != getEventQueue(0),
              "Queue promotion requires one stopped main queue");
@@ -278,6 +297,9 @@ simulate(Tick num_cycles)
                                     EventBase::Progress_Event_Pri, 0));
         }
 
+        // Registered after the static objects it must run before.
+        static const bool exit_guard = std::atexit(exitWhileParallel) == 0;
+        fatal_if(!exit_guard, "Cannot register the parallel exit guard");
         inParallelMode = true;
     }
 

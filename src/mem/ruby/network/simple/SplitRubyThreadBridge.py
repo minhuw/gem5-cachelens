@@ -21,6 +21,8 @@ class SplitRubyThreadBridge(SimObject):
     sync_trace_stride = Param.Unsigned(0, "Host diagnostic every N fences starting at epoch1; 0 disables clocks")
     quantum = Param.Tick(1000, "No greater than native cut-link latency")
     buffers = VectorParam.MessageBuffer([], "Cut links in native link/vnet order")
+    buffer_ruby_systems = VectorParam.RubySystem(
+        [], "Ruby system of each cut buffer (empty: all are ruby_system's)")
     source_roles = VectorParam.Int([], "0 main, 1 HNF island")
     destination_roles = VectorParam.Int([], "Destination owner for each cut")
     controllers = VectorParam.ClockedObject([], "Complete HNF controller islands")

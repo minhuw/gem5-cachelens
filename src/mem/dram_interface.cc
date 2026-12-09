@@ -1132,6 +1132,7 @@ DRAMInterface::Rank::Rank(const DRAMInterfaceParams &_p,
       wakeUpEvent([this]{ processWakeUpEvent(); }, name()),
       stats(_dram, *this)
 {
+    _dram.adoptEventManager(this);
     for (int b = 0; b < _p.banks_per_rank; b++) {
         banks[b].bank = b;
         // GDDR addressing of banks to BG is linear.

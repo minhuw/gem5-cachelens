@@ -34,6 +34,8 @@ class SplitRubyThreadBridge : public SimObject, private PartitionParticipant
         bool localRequestValid;
     };
     RubySystem *ruby;
+    // Owner of each cut buffer's messages (empty: all belong to ruby).
+    const std::vector<RubySystem *> bufferRubies;
     BaseCPU *controlCpu;
     const std::string mode;
     const bool spinWaitRequested;
@@ -82,7 +84,9 @@ class SplitRubyThreadBridge : public SimObject, private PartitionParticipant
     void deliver();
     MsgPtr decode(const Frame &frame);
     void moveIsland(EventQueue *from, EventQueue *to);
+    std::vector<std::pair<EventManager *, int>> ownedManagers() const;
     void movePartition(bool activate);
+    void restackPartition();
     void beginWhileStopped() override;
     Tick nextFenceTick() const;
     void scheduleIoTests();

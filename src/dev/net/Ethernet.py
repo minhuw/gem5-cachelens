@@ -76,6 +76,25 @@ class EtherLink(SimObject):
     dump = Param.EtherDump(NULL, "dump object")
 
 
+class SplitEtherLink(SimObject):
+    """One end of an Ethernet link whose ends may be on different event
+    queues. Each end serializes the frames it transmits like EtherLink and
+    delivers them to the peer end ``delay`` later; set ``peer`` on one end."""
+
+    type = "SplitEtherLink"
+    cxx_header = "dev/net/split_etherlink.hh"
+    cxx_class = "gem5::SplitEtherLink"
+
+    int0 = EtherInt("local interface")
+    peer = Param.SplitEtherLink(NULL, "far end (set on one of the two ends)")
+    delay = Param.Latency("0us", "packet transmit delay (partition lookahead)")
+    speed = Param.NetworkBandwidth("1Gbps", "link speed")
+    packet_overhead = Param.Unsigned(
+        0, "Extra bytes of link occupancy per packet; does not change frame data"
+    )
+    dump = Param.EtherDump(NULL, "dump of the frames this end transmits")
+
+
 class DistEtherLink(SimObject):
     type = "DistEtherLink"
     cxx_header = "dev/net/dist_etherlink.hh"

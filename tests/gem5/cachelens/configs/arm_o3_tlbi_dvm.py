@@ -174,8 +174,9 @@ for core in board.get_processor().get_cores():
 
 if args.split_mode:
     import json
-    from gem5.prebuilt.cachelens.split_partition import attach_chi
-    meta = attach_chi(Root.getInstance(), board, args.split_mode, "cpu1-control-hnf1")
+    from gem5.prebuilt.cachelens.split_partition import attach
+    # CPU1 and the control CPU0 each on their own queue, the HNFs on a third.
+    meta = attach(Root.getInstance(), board, args.split_mode, cpus={1: 1, 0: 2}, llc_queues=[3])
     (Path(m5.options.outdir) / "split.json").write_text(json.dumps(meta, indent=2) + "\n")
 m5.instantiate()
 board._post_instantiate()
