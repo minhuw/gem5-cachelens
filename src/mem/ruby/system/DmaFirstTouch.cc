@@ -28,9 +28,12 @@
 
 #include "mem/ruby/system/DmaFirstTouch.hh"
 
+#include <algorithm>
 #include <cassert>
+#include <tuple>
 
 #include "base/intmath.hh"
+#include "base/logging.hh"
 
 namespace gem5
 {
@@ -106,6 +109,152 @@ DmaFirstTouch::deviceRead(Addr addr, unsigned size, Tick now,
         s.lines.erase(it);
         --count;
     }
+}
+
+bool
+DmaFirstTouch::tracksUnlocked(Addr addr, unsigned size)
+{
+    for (Addr line = addr & lineMask; line < addr + size;
+         line += ~lineMask + 1) {
+        const Stripe &s = stripe(line);
+        if (s.lines.count(line))
+            return true;
+    }
+    return false;
+}
+
+unsigned
+DmaFirstTouchStage::addSource(const std::string &name)
+{
+    panic_if(active, "DMA first-touch source %s added while staging", name);
+    sources.emplace_back();
+    sources.back().name = name;
+    return sources.size() - 1;
+}
+
+void
+DmaFirstTouchStage::begin()
+{
+    panic_if(active, "DMA first-touch staging already active");
+    std::vector<unsigned> order(sources.size());
+    for (unsigned i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [this](unsigned a, unsigned b) {
+        return sources[a].name < sources[b].name;
+    });
+    for (unsigned r = 0; r < order.size(); ++r) {
+        panic_if(r && sources[order[r]].name == sources[order[r - 1]].name,
+                 "DMA first-touch sources share the name %s",
+                 sources[order[r]].name);
+        Source &s = sources[order[r]];
+        s.rank = r;
+        s.owner = nullptr;
+        panic_if(!s.ops.empty(), "DMA first-touch ops staged before begin");
+    }
+    latest = 0;
+    active = true;
+}
+
+bool
+DmaFirstTouchStage::claim(unsigned source, const void *thread)
+{
+    Source &s = sources[source];
+    if (!s.owner)
+        s.owner = thread;
+    return s.owner == thread;
+}
+
+uint64_t
+DmaFirstTouchStage::append(unsigned source, Kind kind, Addr addr,
+                           unsigned size, Tick tick, bool store, int port,
+                           bool eager, const DmaFirstTouch::Emit &emit)
+{
+    panic_if(!active, "DMA first-touch append while not staging");
+    uint64_t started = 0;
+    if (eager) {
+        if (tick > latest)
+            started = apply(tick, emit);
+        latest = std::max(latest, tick);
+    }
+    Source &s = sources[source];
+    panic_if(!s.ops.empty() && tick < s.ops.back().tick,
+             "DMA first-touch source %s went back in time", s.name);
+    s.ops.push_back({tick, s.seq++, addr, size, port, epoch, kind, store,
+                     kind == Access && table.tracksUnlocked(addr, size)});
+    return started;
+}
+
+bool
+DmaFirstTouchStage::writes(const Op &op) const
+{
+    const Addr mask = table.lineAddressMask();
+    for (Addr line = op.addr & mask; line < op.addr + op.size;
+         line += ~mask + 1) {
+        if (std::binary_search(written.begin(), written.end(), line))
+            return true;
+    }
+    return false;
+}
+
+uint64_t
+DmaFirstTouchStage::apply(Tick before, const DmaFirstTouch::Emit &emit)
+{
+    const Addr mask = table.lineAddressMask();
+    written.clear();
+    for (const Source &s : sources) {
+        for (const Op &op : s.ops) {
+            if (op.tick >= before)
+                break;
+            if (op.kind != Write)
+                continue;
+            for (Addr line = op.addr & mask; line < op.addr + op.size;
+                 line += ~mask + 1)
+                written.push_back(line);
+        }
+    }
+    std::sort(written.begin(), written.end());
+    batch.clear();
+    for (Source &s : sources) {
+        size_t n = 0;
+        for (; n < s.ops.size() && s.ops[n].tick < before; ++n) {
+            const Op &op = s.ops[n];
+            // A fresh tag that saw no tracked line: no-op unless this batch
+            // DMA-writes one of its lines.
+            if (op.kind == Access && op.epoch == epoch && !op.tracked &&
+                !writes(op))
+                continue;
+            batch.push_back({op.tick, s.rank, op.seq, op});
+        }
+        s.ops.erase(s.ops.begin(), s.ops.begin() + n);
+    }
+    if (batch.empty())
+        return 0;
+    std::sort(batch.begin(), batch.end(), [](const Ranked &a,
+                                             const Ranked &b) {
+        return std::tie(a.tick, a.rank, a.seq) <
+               std::tie(b.tick, b.rank, b.seq);
+    });
+    uint64_t started = 0;
+    for (const Ranked &r : batch) {
+        const Op &op = r.op;
+        if (op.kind == Write)
+            started += table.dmaWrite(op.addr, op.size, op.tick, emit);
+        else if (op.kind == Access)
+            table.access(op.addr, op.size, op.tick, op.store, op.port, emit);
+        else
+            table.deviceRead(op.addr, op.size, op.tick, emit);
+    }
+    ++epoch;
+    return started;
+}
+
+uint64_t
+DmaFirstTouchStage::end(const DmaFirstTouch::Emit &emit)
+{
+    panic_if(!active, "DMA first-touch staging not active");
+    uint64_t started = apply(MaxTick, emit);
+    active = false;
+    return started;
 }
 
 } // namespace ruby

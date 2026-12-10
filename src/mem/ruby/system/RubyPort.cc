@@ -72,7 +72,8 @@ RubyPort::RubyPort(const Params &p)
       gotAddrRanges(p.port_interrupt_out_port_connection_count),
       m_isCPUSequencer(p.is_cpu_sequencer),
       m_dma_probe(p.ruby_system->getDmaProbe()),
-      m_dma_probe_device(p.dma_probe_device)
+      m_dma_probe_device(p.dma_probe_device),
+      m_dma_probe_source(m_dma_probe ? m_dma_probe->addSource(name()) : 0)
 {
     assert(m_version != -1);
     // These send toward the I/O side, the board's queue, wherever the port is.
@@ -341,7 +342,8 @@ RubyPort::MemResponsePort::recvTimingReq(PacketPtr pkt)
     // and return false.
     if (requestStatus == RequestStatus_Issued) {
         if (probe) {
-            owner.m_dma_probe->cpuAccess(probe_addr, probe_size, probe_store,
+            owner.m_dma_probe->cpuAccess(owner.m_dma_probe_source, probe_addr,
+                                         probe_size, probe_store,
                                          owner.m_version);
         }
         DPRINTF(RubyPort, "Request %s 0x%x issued\n", pkt->cmdString(),
@@ -521,9 +523,11 @@ RubyPort::ruby_hit_callback(PacketPtr pkt)
 
     if (m_dma_probe && m_dma_probe_device) {
         if (pkt->isWrite())
-            m_dma_probe->dmaWrite(pkt->getAddr(), pkt->getSize());
+            m_dma_probe->dmaWrite(m_dma_probe_source, pkt->getAddr(),
+                                  pkt->getSize());
         else if (pkt->isRead())
-            m_dma_probe->dmaRead(pkt->getAddr(), pkt->getSize());
+            m_dma_probe->dmaRead(m_dma_probe_source, pkt->getAddr(),
+                                 pkt->getSize());
     }
 
     // First we must retrieve the request port from the sender State

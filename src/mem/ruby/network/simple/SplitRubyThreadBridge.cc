@@ -649,6 +649,7 @@ void SplitRubyThreadBridge::deliver()
 {
     Tick now = curTick();
     PartitionParticipant::checkAllWhileStopped();
+    PartitionParticipant::fenceAllWhileStopped();
     insideFence = true;
     for (unsigned source = 0; source < queueCount; ++source) {
         for (const auto &frame : pending[source]) {

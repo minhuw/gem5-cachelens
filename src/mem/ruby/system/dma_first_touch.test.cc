@@ -28,6 +28,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <random>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include "mem/ruby/system/DmaFirstTouch.hh"
@@ -125,4 +129,228 @@ TEST(DmaFirstTouch, DeviceReadCensorsAndDrops)
     EXPECT_EQ(table.lines(), 0);
     table.access(0x8000, 64, 12, false, 0, r.emit());
     EXPECT_EQ(r.events.size(), 2);
+}
+
+namespace
+{
+
+using Kind = DmaFirstTouchStage::Kind;
+
+struct Op
+{
+    unsigned source;
+    Tick tick;
+    Kind kind;
+    Addr addr;
+    unsigned size;
+    bool store;
+};
+
+bool
+same(const DmaFirstTouch::Event &a, const DmaFirstTouch::Event &b)
+{
+    return std::tie(a.dma, a.end, a.line, a.store, a.rewritten, a.port,
+                    a.deviceRead) ==
+           std::tie(b.dma, b.end, b.line, b.store, b.rewritten, b.port,
+                    b.deviceRead);
+}
+
+const std::vector<std::string> names = {"sys.cpu2.l1", "sys.dma", "sys.cpu0.l1",
+                                        "sys.cpu1.l1"};
+
+// Per source, ticks rise with many ties; few lines, so DMA writes, CPU
+// accesses and device reads of one line meet within a tick and a quantum.
+std::vector<std::vector<Op>>
+streams(std::mt19937 &rng)
+{
+    std::vector<std::vector<Op>> ops(names.size());
+    for (unsigned src = 0; src < names.size(); ++src) {
+        Tick tick = 0;
+        const bool device = names[src] == "sys.dma";
+        for (int i = 0; i < 300; ++i) {
+            tick += rng() % 3 == 0 ? 0 : 1 + rng() % 400;
+            Addr addr = 0x1000 + (rng() % 6) * 64 + (rng() % 2) * 40;
+            unsigned size = rng() % 2 ? 8 : 64;
+            Kind kind = device ? (rng() % 4 ? Kind::Write : Kind::DeviceRead)
+                               : Kind::Access;
+            ops[src].push_back({src, tick, kind, addr, size, bool(rng() % 2)});
+        }
+    }
+    return ops;
+}
+
+struct StagedRun
+{
+    DmaFirstTouch table{64, 1024};
+    DmaFirstTouchStage stage{table};
+    std::vector<DmaFirstTouch::Event> events;
+    uint64_t started = 0;
+    DmaFirstTouch::Emit emit = [this](const DmaFirstTouch::Event &e) {
+        events.push_back(e);
+    };
+    std::vector<unsigned> ids;
+
+    // Registration order differs from the name order and between runs.
+    explicit StagedRun(std::mt19937 &rng)
+    {
+        std::vector<unsigned> order = {0, 1, 2, 3};
+        std::shuffle(order.begin(), order.end(), rng);
+        ids.resize(names.size());
+        for (unsigned src : order)
+            ids[src] = stage.addSource(names[src]);
+        stage.begin();
+    }
+    void append(const Op &op, bool eager)
+    {
+        started += stage.append(ids[op.source], op.kind, op.addr, op.size,
+                                op.tick, op.store, int(op.source), eager,
+                                emit);
+    }
+};
+
+// Every operation applied at once in (tick, name, per-source order).
+std::vector<DmaFirstTouch::Event>
+reference(const std::vector<std::vector<Op>> &ops, uint64_t &started)
+{
+    std::vector<std::tuple<Tick, std::string, size_t, Op>> all;
+    for (const auto &stream : ops)
+        for (size_t i = 0; i < stream.size(); ++i)
+            all.emplace_back(stream[i].tick, names[stream[i].source], i,
+                             stream[i]);
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) {
+        return std::tie(std::get<0>(a), std::get<1>(a), std::get<2>(a)) <
+               std::tie(std::get<0>(b), std::get<1>(b), std::get<2>(b));
+    });
+    DmaFirstTouch table(64, 1024);
+    Recorder r;
+    started = 0;
+    for (const auto &entry : all) {
+        const Op &op = std::get<3>(entry);
+        if (op.kind == Kind::Write)
+            started += table.dmaWrite(op.addr, op.size, op.tick, r.emit());
+        else if (op.kind == Kind::Access)
+            table.access(op.addr, op.size, op.tick, op.store, int(op.source),
+                         r.emit());
+        else
+            table.deviceRead(op.addr, op.size, op.tick, r.emit());
+    }
+    return r.events;
+}
+
+void
+expectSame(const std::vector<DmaFirstTouch::Event> &a,
+           const std::vector<DmaFirstTouch::Event> &b)
+{
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        ASSERT_TRUE(same(a[i], b[i])) << "event " << i;
+}
+
+} // anonymous namespace
+
+// Thread mode: each source appends in its own order, interleaved with the
+// others at random; fences at random ticks apply what lies below them,
+// including after appends at the fence tick itself (events that ran
+// before the fence at that tick).
+TEST(DmaFirstTouchStage, ThreadOrderAndFencesDoNotMatter)
+{
+    std::mt19937 rng(1);
+    for (int trial = 0; trial < 200; ++trial) {
+        auto ops = streams(rng);
+        uint64_t want_started;
+        auto want = reference(ops, want_started);
+        ASSERT_FALSE(want.empty());
+        StagedRun run(rng);
+        std::vector<size_t> next(ops.size(), 0);
+        Tick fence = 0;
+        while (true) {
+            fence += 1 + rng() % 700;
+            bool left = false;
+            while (true) {
+                std::vector<unsigned> ready;
+                for (unsigned src = 0; src < ops.size(); ++src) {
+                    if (next[src] == ops[src].size())
+                        continue;
+                    left = true;
+                    Tick t = ops[src][next[src]].tick;
+                    // Below the fence, or at it with a coin flip.
+                    if (t < fence || (t == fence && rng() % 2))
+                        ready.push_back(src);
+                }
+                if (ready.empty())
+                    break;
+                unsigned src = ready[rng() % ready.size()];
+                run.append(ops[src][next[src]++], false);
+            }
+            run.started += run.stage.apply(fence, run.emit);
+            if (!left)
+                break;
+        }
+        run.started += run.stage.end(run.emit);
+        EXPECT_FALSE(run.stage.staging());
+        expectSame(want, run.events);
+        EXPECT_EQ(want_started, run.started);
+    }
+}
+
+// Fenced mode: one thread runs every source in tick order (same-tick order
+// at random) with eager applies, plus dispatcher applies at random.
+TEST(DmaFirstTouchStage, FencedEagerMatchesThread)
+{
+    std::mt19937 rng(2);
+    for (int trial = 0; trial < 200; ++trial) {
+        auto ops = streams(rng);
+        uint64_t want_started;
+        auto want = reference(ops, want_started);
+        StagedRun run(rng);
+        std::vector<size_t> next(ops.size(), 0);
+        while (true) {
+            Tick now = MaxTick;
+            for (unsigned src = 0; src < ops.size(); ++src)
+                if (next[src] < ops[src].size())
+                    now = std::min(now, ops[src][next[src]].tick);
+            if (now == MaxTick)
+                break;
+            std::vector<unsigned> ready;
+            for (unsigned src = 0; src < ops.size(); ++src)
+                if (next[src] < ops[src].size() &&
+                    ops[src][next[src]].tick == now)
+                    ready.push_back(src);
+            unsigned src = ready[rng() % ready.size()];
+            if (rng() % 8 == 0)
+                run.started += run.stage.apply(now, run.emit);
+            run.append(ops[src][next[src]++], true);
+        }
+        run.started += run.stage.end(run.emit);
+        expectSame(want, run.events);
+        EXPECT_EQ(want_started, run.started);
+    }
+}
+
+// The order inside a tick is by source name: a DMA write and a CPU access
+// of one line at one tick give the same result in either host order.
+TEST(DmaFirstTouchStage, SameTickOrderIsByName)
+{
+    for (bool write_first : {true, false}) {
+        DmaFirstTouch table(64, 16);
+        DmaFirstTouchStage stage(table);
+        Recorder r;
+        unsigned dma = stage.addSource("b.dma");
+        unsigned cpu = stage.addSource("a.cpu");
+        stage.begin();
+        EXPECT_TRUE(stage.claim(dma, &table));
+        EXPECT_FALSE(stage.claim(dma, &stage));
+        if (write_first)
+            stage.append(dma, Kind::Write, 0x40, 64, 7, false, -1, false,
+                         r.emit());
+        stage.append(cpu, Kind::Access, 0x40, 8, 7, false, 3, false, r.emit());
+        if (!write_first)
+            stage.append(dma, Kind::Write, 0x40, 64, 7, false, -1, false,
+                         r.emit());
+        EXPECT_EQ(stage.end(r.emit()), 1);
+        // a.cpu ranks first: its access precedes the write, so the line
+        // stays tracked and no sample is emitted.
+        EXPECT_TRUE(r.events.empty());
+        EXPECT_EQ(table.lines(), 1);
+    }
 }

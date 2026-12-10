@@ -34,7 +34,9 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "base/types.hh"
 
@@ -74,6 +76,11 @@ class DmaFirstTouch
                 const Emit &emit);
     void deviceRead(Addr addr, unsigned size, Tick now, const Emit &emit);
 
+    /** Whether any line of [addr, addr + size) is tracked. Unlocked: only
+     * while no thread can modify the table. */
+    bool tracksUnlocked(Addr addr, unsigned size);
+
+    Addr lineAddressMask() const { return lineMask; }
     uint64_t lines() const { return count.load(); }
     uint64_t overflow() const { return dropped.load(); }
 
@@ -92,6 +99,90 @@ class DmaFirstTouch
     std::atomic<uint64_t> count{0};
     std::atomic<uint64_t> dropped{0};
     std::array<Stripe, Stripes> stripes;
+};
+
+/**
+ * The table's operations in a partitioned run, independent of host thread
+ * order. Each source (a RubyPort) appends its own operations from its own
+ * event-queue thread; apply(before), called while every queue is stopped,
+ * applies the staged operations below that tick in (tick, source rank,
+ * source sequence) order, the rank being the source name's sort position.
+ * Thread and fenced runs therefore apply one sequence whatever the host
+ * order and wherever their apply points fall. The table changes only in
+ * apply, so a CPU access is tagged at append time, without locks, with
+ * whether it touches a tracked line; an untagged access is skipped unless
+ * the table changed since (stale tag) or the same batch DMA-writes one of
+ * its lines, in which cases it is applied in order like any other.
+ */
+class DmaFirstTouchStage
+{
+  public:
+    enum Kind : uint8_t { Write, Access, DeviceRead };
+
+    explicit DmaFirstTouchStage(DmaFirstTouch &table) : table(table) {}
+
+    /** Construction time only. */
+    unsigned addSource(const std::string &name);
+    /** Ranks the sources and starts staging (all queues stopped). */
+    void begin();
+    bool staging() const { return active; }
+    /** The first thread to append to source after begin owns it; false
+     * if another one already does. */
+    bool claim(unsigned source, const void *thread);
+    /** Appends one operation of source at tick. eager: a single host
+     * thread runs every source and no later append can lie below tick
+     * (fenced), so everything staged below it is applied first. Returns
+     * the lines that applied DMA writes started. */
+    uint64_t append(unsigned source, Kind kind, Addr addr, unsigned size,
+                    Tick tick, bool store, int port, bool eager,
+                    const DmaFirstTouch::Emit &emit);
+    /** Applies every staged operation below before (all queues stopped).
+     * Returns the lines DMA writes started. */
+    uint64_t apply(Tick before, const DmaFirstTouch::Emit &emit);
+    /** Applies everything and stops staging (all queues stopped). */
+    uint64_t end(const DmaFirstTouch::Emit &emit);
+
+  private:
+    struct Op
+    {
+        Tick tick;
+        uint64_t seq;
+        Addr addr;
+        uint32_t size;
+        int32_t port;
+        uint64_t epoch;
+        Kind kind;
+        bool store;
+        bool tracked;
+    };
+    struct alignas(64) Source
+    {
+        std::string name;
+        unsigned rank = 0;
+        uint64_t seq = 0;
+        const void *owner = nullptr;
+        std::vector<Op> ops;
+    };
+    struct Ranked
+    {
+        Tick tick;
+        unsigned rank;
+        uint64_t seq;
+        Op op;
+    };
+
+    bool writes(const Op &op) const;
+
+    DmaFirstTouch &table;
+    std::vector<Source> sources;
+    bool active = false;
+    // Number of applies that changed the table; tags of an older epoch
+    // are stale. Written only while all queues are stopped.
+    uint64_t epoch = 0;
+    // Eager appends only (one host thread): the latest staged tick.
+    Tick latest = 0;
+    std::vector<Addr> written;
+    std::vector<Ranked> batch;
 };
 
 } // namespace ruby

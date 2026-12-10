@@ -38,6 +38,8 @@ class PartitionParticipant
     virtual void prepareWhileStopped() {}
     virtual void beginWhileStopped() {}
     virtual void checkWhileStopped() const {}
+    /** At every fence of the active partition, all queues stopped. */
+    virtual void fenceWhileStopped() {}
     virtual void endWhileStopped() {}
 
   public:
@@ -62,6 +64,10 @@ class PartitionParticipant
     static void checkAllWhileStopped()
     {
         for (auto *object : registry()) object->checkWhileStopped();
+    }
+    static void fenceAllWhileStopped()
+    {
+        for (auto *object : registry()) object->fenceWhileStopped();
     }
     static void endAllWhileStopped()
     {

@@ -265,6 +265,7 @@ class RubyPort : public ClockedObject
     // requests end them (CPU).
     RubyDmaProbe *m_dma_probe;
     bool m_dma_probe_device;
+    unsigned m_dma_probe_source;
 };
 
 } // namespace ruby

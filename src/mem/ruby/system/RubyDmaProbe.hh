@@ -30,6 +30,7 @@
 #define __MEM_RUBY_SYSTEM_RUBYDMAPROBE_HH__
 
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "base/output.hh"
@@ -37,6 +38,7 @@
 #include "base/types.hh"
 #include "mem/ruby/system/DmaFirstTouch.hh"
 #include "params/RubyDmaProbe.hh"
+#include "sim/partition_participant.hh"
 #include "sim/sim_object.hh"
 
 namespace gem5
@@ -53,22 +55,40 @@ namespace ruby
  * records: DMA tick, end tick, line | flags (bit 0 store, bit 1 rewritten
  * by DMA before any CPU access, bit 2 read by device DMA before any CPU
  * access) | port << 48.
+ *
+ * While the run is partitioned (fenced or thread), every port's calls are
+ * staged (DmaFirstTouchStage) and applied in (tick, port, sequence) order
+ * at each fence, before each stats dump and at the end, so both modes
+ * produce the same samples, stats and file whatever the host order.
  */
-class RubyDmaProbe : public SimObject
+class RubyDmaProbe : public SimObject, private PartitionParticipant
 {
   public:
     PARAMS(RubyDmaProbe);
     RubyDmaProbe(const Params &p);
 
-    void dmaWrite(Addr addr, unsigned size);
-    void cpuAccess(Addr addr, unsigned size, bool store, int port);
-    void dmaRead(Addr addr, unsigned size);
+    /** A RubyPort's source id; construction time only. */
+    unsigned addSource(const std::string &name);
+    void dmaWrite(unsigned source, Addr addr, unsigned size);
+    void cpuAccess(unsigned source, Addr addr, unsigned size, bool store,
+                   int port);
+    void dmaRead(unsigned source, Addr addr, unsigned size);
+
+    void preDumpStats() override;
 
   private:
+    void beginWhileStopped() override;
+    void fenceWhileStopped() override;
+    void endWhileStopped() override;
+    void stage(unsigned source, DmaFirstTouchStage::Kind kind, Addr addr,
+               unsigned size, bool store, int port);
+    void applyStaged(Tick before);
+    void started(uint64_t lines);
     void record(const DmaFirstTouch::Event &event);
     void flush();
 
     DmaFirstTouch table;
+    DmaFirstTouchStage staged;
     DmaFirstTouch::Emit emit;
     std::mutex recordLock;
     OutputStream *out = nullptr;

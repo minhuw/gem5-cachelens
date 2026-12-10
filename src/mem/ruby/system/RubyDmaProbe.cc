@@ -31,6 +31,7 @@
 #include "base/logging.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
+#include "sim/eventq.hh"
 
 namespace gem5
 {
@@ -39,7 +40,7 @@ namespace ruby
 {
 
 RubyDmaProbe::RubyDmaProbe(const Params &p)
-    : SimObject(p), table(p.line_bytes, p.max_lines),
+    : SimObject(p), table(p.line_bytes, p.max_lines), staged(table),
       emit([this](const DmaFirstTouch::Event &e) { record(e); }),
       stats(this)
 {
@@ -48,6 +49,9 @@ RubyDmaProbe::RubyDmaProbe(const Params &p)
         fatal_if(!out, "%s: cannot create %s", name(), p.sample_file);
         buffer.reserve(3 << 16);
         registerExitCallback([this]() {
+            // An exit inside a partitioned stretch leaves staged calls.
+            if (staged.staging())
+                applyStaged(MaxTick);
             std::lock_guard<std::mutex> guard(recordLock);
             flush();
             out->stream()->flush();
@@ -55,25 +59,96 @@ RubyDmaProbe::RubyDmaProbe(const Params &p)
     }
 }
 
-void
-RubyDmaProbe::dmaWrite(Addr addr, unsigned size)
+unsigned
+RubyDmaProbe::addSource(const std::string &name)
 {
-    unsigned started = table.dmaWrite(addr, size, curTick(), emit);
+    return staged.addSource(name);
+}
+
+void
+RubyDmaProbe::dmaWrite(unsigned source, Addr addr, unsigned size)
+{
+    if (staged.staging())
+        stage(source, DmaFirstTouchStage::Write, addr, size, false, -1);
+    else
+        started(table.dmaWrite(addr, size, curTick(), emit));
+}
+
+void
+RubyDmaProbe::cpuAccess(unsigned source, Addr addr, unsigned size,
+                        bool store, int port)
+{
+    if (staged.staging())
+        stage(source, DmaFirstTouchStage::Access, addr, size, store, port);
+    else
+        table.access(addr, size, curTick(), store, port, emit);
+}
+
+void
+RubyDmaProbe::dmaRead(unsigned source, Addr addr, unsigned size)
+{
+    if (staged.staging())
+        stage(source, DmaFirstTouchStage::DeviceRead, addr, size, false, -1);
+    else
+        table.deviceRead(addr, size, curTick(), emit);
+}
+
+void
+RubyDmaProbe::stage(unsigned source, DmaFirstTouchStage::Kind kind,
+                    Addr addr, unsigned size, bool store, int port)
+{
+    // Each port runs on one queue thread: its staged calls need no lock.
+    fatal_if(!staged.claim(source, curEventQueue()),
+             "%s: a port's calls came from two event queues", name());
+    // Fenced (one host thread): nothing later can lie below curTick. In
+    // thread mode the appends apply nothing and take no shared lock.
+    const bool eager = !inParallelMode;
+    uint64_t lines = staged.append(source, kind, addr, size, curTick(), store,
+                                   port, eager, emit);
+    if (eager)
+        started(lines);
+}
+
+void
+RubyDmaProbe::applyStaged(Tick before)
+{
+    started(staged.apply(before, emit));
+}
+
+void
+RubyDmaProbe::started(uint64_t lines)
+{
     std::lock_guard<std::mutex> guard(recordLock);
-    stats.dmaLines += started;
+    stats.dmaLines += lines;
     stats.overflow = table.overflow();
 }
 
 void
-RubyDmaProbe::cpuAccess(Addr addr, unsigned size, bool store, int port)
+RubyDmaProbe::beginWhileStopped()
 {
-    table.access(addr, size, curTick(), store, port, emit);
+    staged.begin();
 }
 
 void
-RubyDmaProbe::dmaRead(Addr addr, unsigned size)
+RubyDmaProbe::fenceWhileStopped()
 {
-    table.deviceRead(addr, size, curTick(), emit);
+    // Every queue has passed every tick below the fence.
+    applyStaged(curTick());
+}
+
+void
+RubyDmaProbe::endWhileStopped()
+{
+    started(staged.end(emit));
+}
+
+void
+RubyDmaProbe::preDumpStats()
+{
+    SimObject::preDumpStats();
+    // Dumps run with every queue stopped at curTick.
+    if (staged.staging())
+        applyStaged(curTick());
 }
 
 void
