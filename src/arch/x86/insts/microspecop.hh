@@ -29,7 +29,9 @@
 #define __ARCH_X86_INSTS_MICROSPECOP_HH__
 
 #include "arch/x86/insts/microop.hh"
+#include "cpu/base.hh"
 #include "cpu/exec_context.hh"
+#include "cpu/thread_context.hh"
 
 namespace gem5
 {
@@ -51,7 +53,23 @@ class MicroHalt : public InstOperands<X86MicroopBase>
     Fault
     execute(ExecContext *xc, trace::InstRecord *) const override
     {
-        xc->tcBase()->suspend();
+        ThreadContext *tc = xc->tcBase();
+        // HLT and MWAIT (ECX[0] = 0; CPUID.5 offers no interrupt break
+        // extension) do not halt while an interrupt the core would take
+        // is pending. The local APIC wakes a thread only when it posts an
+        // interrupt, and O3 only if the thread is already suspended
+        // (Interrupts::requestInterrupt, o3::CPU::wakeup), so one posted
+        // earlier would wait for the next interrupt: O3 executes the halt
+        // at the ROB head while commit waits for it to drain before
+        // taking the interrupt that STI just unmasked. STI's RFLAGS write
+        // serializes, so the IF read here is committed for STI; HLT and
+        // STI; MWAIT. requestInterrupt runs on this CPU's event queue
+        // (partitioned runs cross into it on the wire,
+        // RubyPort::PioResponsePort), so nothing is posted between this
+        // check and suspend().
+        if (tc->getCpuPtr()->checkInterrupts(tc->threadId()))
+            return NoFault;
+        tc->suspend();
         return NoFault;
     }
 };
