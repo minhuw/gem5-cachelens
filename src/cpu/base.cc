@@ -292,6 +292,7 @@ BaseCPU::mwait(ThreadID tid)
     // MWAIT does not halt unless a MONITOR armed the monitor and no store
     // has triggered it since (SDM MWAIT). Either way it consumes the
     // arming; a store to the line wakes the core while it waits.
+    baseStats.mwaitTriggered += monitor.armed && monitor.triggered;
     bool halt = monitor.armed && !monitor.triggered;
     monitor.armed = false;
     monitor.triggered = false;
@@ -415,7 +416,10 @@ BaseCPUStats::BaseCPUStats(statistics::Group *parent)
       ADD_STAT(numWorkItemsStarted, statistics::units::Count::get(),
                "Number of work items this cpu started"),
       ADD_STAT(numWorkItemsCompleted, statistics::units::Count::get(),
-               "Number of work items this cpu completed")
+               "Number of work items this cpu completed"),
+      ADD_STAT(mwaitTriggered, statistics::units::Count::get(),
+               "MWAITs that did not halt because a store had triggered "
+               "the armed monitor")
 {
     cpi.precision(6);
     cpi = numCycles / numInsts;

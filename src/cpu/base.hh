@@ -671,6 +671,8 @@ class BaseCPU : public ClockedObject
         statistics::Formula ipc;
         statistics::Scalar numWorkItemsStarted;
         statistics::Scalar numWorkItemsCompleted;
+        // MWAITs that did not halt: a store had triggered the monitor
+        statistics::Scalar mwaitTriggered;
     } baseStats;
 
   private:

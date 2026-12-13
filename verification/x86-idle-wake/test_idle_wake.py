@@ -73,9 +73,11 @@ def run_monitor_store(case, cpu, hierarchy, workdir):
     match = re.search(r"^RESULT (.+)$", stdout, re.M)
     assert match, stdout
     # Simple CPUs have no quiesceCycles; a waiter that halts until the
-    # WAKE store exits after the writer's delay loop.
+    # WAKE store exits after the writer's delay loop. mwaitTriggered
+    # counts the waiter's MWAITs skipped for a triggered monitor.
     return (match.group(1), stat("simTicks"),
-            stat("board.processor.cores0.core.numCycles"))
+            stat("board.processor.cores0.core.numCycles"),
+            stat("board.processor.cores0.core.mwaitTriggered"))
 
 
 @unittest.skipUnless(os.environ.get("X86_IDLE_WAKE_GEM5"),
@@ -119,13 +121,14 @@ class MonitorStoreTest(unittest.TestCase):
     def test_store_before_mwait_prevents_halt(self):
         for cpu, hierarchy in MONITOR_SYSTEMS:
             with self.subTest(cpu=cpu, hierarchy=hierarchy):
-                self.assertEqual(self.case("STORE", cpu, hierarchy)[0], EXIT)
+                cause, _, _, skipped = self.case("STORE", cpu, hierarchy)
+                self.assertEqual((cause, skipped), (EXIT, 1))
 
     def test_store_wakes_mwait(self):
         for cpu, hierarchy in MONITOR_SYSTEMS:
             with self.subTest(cpu=cpu, hierarchy=hierarchy):
-                cause, ticks, _ = self.case("WAKE", cpu, hierarchy)
-                self.assertEqual(cause, EXIT)
+                cause, ticks, _, skipped = self.case("WAKE", cpu, hierarchy)
+                self.assertEqual((cause, skipped), (EXIT, 0))
                 # Halted in MWAIT until the store after the writer's 10k
                 # iteration delay (~10 us at 1 GHz); no halt exits < 1 us.
                 self.assertGreater(ticks, 5_000_000)
@@ -136,8 +139,9 @@ class MonitorStoreTest(unittest.TestCase):
         for case in ("NOSTORE", "REARM"):
             for cpu, hierarchy in MONITOR_SYSTEMS:
                 with self.subTest(case=case, cpu=cpu, hierarchy=hierarchy):
-                    cause, _, cycles = self.case(case, cpu, hierarchy)
-                    self.assertEqual(cause, LIMIT)
+                    cause, _, cycles, skipped = self.case(case, cpu,
+                                                          hierarchy)
+                    self.assertEqual((cause, skipped), (LIMIT, 0))
                     # Halted for good: far fewer than the limit's 100k.
                     self.assertLess(cycles, 50_000)
 
