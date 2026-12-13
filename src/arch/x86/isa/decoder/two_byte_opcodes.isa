@@ -76,7 +76,11 @@
                 0x1: decode MODRM_MOD {
                     0x3: decode MODRM_RM {
                         0x0: MonitorInst::monitor({{
-                           xc->armMonitor(Rax);
+                           uint64_t m = 0;          //mem
+                           fault = readMemAtomic(xc, traceData, Rax, m,
+                                                 1, 0);
+                           if (fault == NoFault)
+                               xc->armMonitorAtomic(Rax, xc->tcBase());
                         }});
                         0x1: MwaitInst::mwait({{
                            uint64_t m = 0;          //mem
@@ -85,9 +89,9 @@
                            readMemAtomic(xc, traceData,
                                          xc->getAddrMonitor()->vAddr,
                                          m, s, f);
-                           xc->mwaitAtomic(xc->tcBase());
                            MicroHalt hltObj(machInst, mnemonic, 0x0);
-                           hltObj.execute(xc, traceData);
+                           if (xc->mwait())
+                               hltObj.execute(xc, traceData);
                         }});
                         default: Inst::UD2();
                     }

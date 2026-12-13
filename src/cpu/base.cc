@@ -249,71 +249,58 @@ BaseCPU::postInterrupt(ThreadID tid, int int_num, int index)
 }
 
 void
-BaseCPU::armMonitor(ThreadID tid, Addr address)
+BaseCPU::armMonitor(ThreadID tid, PacketPtr pkt)
 {
     assert(tid < numThreads);
-    AddressMonitor &monitor = addressMonitor[tid];
-
-    monitor.armed = true;
-    monitor.vAddr = address;
-    monitor.pAddr = 0x0;
-    DPRINTF(Mwait, "[tid:%d] Armed monitor (vAddr=0x%lx)\n", tid, address);
-}
-
-bool
-BaseCPU::mwait(ThreadID tid, PacketPtr pkt)
-{
-    assert(tid < numThreads);
-    AddressMonitor &monitor = addressMonitor[tid];
-
-    if (!monitor.gotWakeup) {
-        Addr block_size = cacheLineSize();
-        Addr mask = ~(block_size - 1);
-
-        assert(pkt->req->hasPaddr());
-        monitor.pAddr = pkt->getAddr() & mask;
-        monitor.waiting = true;
-
-        DPRINTF(Mwait, "[tid:%d] mwait called (vAddr=0x%lx, "
-                "line's paddr=0x%lx)\n", tid, monitor.vAddr, monitor.pAddr);
-        return true;
-    } else {
-        monitor.gotWakeup = false;
-        return false;
-    }
+    assert(pkt->req->hasPaddr() && pkt->req->hasVaddr());
+    // MONITOR reads its address like a byte load (SDM), which gives the
+    // physical line that a store must hit to trigger the monitor.
+    addressMonitor[tid].arm(pkt->req->getVaddr(),
+                            pkt->getAddr() & ~Addr(cacheLineSize() - 1));
+    DPRINTF(Mwait, "[tid:%d] Armed monitor (vAddr=0x%lx, line's "
+            "paddr=0x%lx)\n", tid, addressMonitor[tid].vAddr,
+            addressMonitor[tid].pAddr);
 }
 
 void
-BaseCPU::mwaitAtomic(ThreadID tid, ThreadContext *tc, BaseMMU *mmu)
+BaseCPU::armMonitorAtomic(ThreadID tid, Addr address, ThreadContext *tc,
+                          BaseMMU *mmu)
+{
+    assert(tid < numThreads);
+
+    RequestPtr req = std::make_shared<Request>();
+    req->setVirt(address, 1, 0x0, dataRequestorId(),
+            tc->pcState().instAddr());
+
+    // translate to physical address; MONITOR's byte load already did
+    Fault fault = mmu->translateAtomic(req, tc, BaseMMU::Read);
+    assert(fault == NoFault);
+
+    addressMonitor[tid].arm(address,
+                            req->getPaddr() & ~Addr(cacheLineSize() - 1));
+    DPRINTF(Mwait, "[tid:%d] Armed monitor (vAddr=0x%lx, line's "
+            "paddr=0x%lx)\n", tid, addressMonitor[tid].vAddr,
+            addressMonitor[tid].pAddr);
+}
+
+bool
+BaseCPU::mwait(ThreadID tid)
 {
     assert(tid < numThreads);
     AddressMonitor &monitor = addressMonitor[tid];
 
-    RequestPtr req = std::make_shared<Request>();
+    // MWAIT does not halt unless a MONITOR armed the monitor and no store
+    // has triggered it since (SDM MWAIT). Either way it consumes the
+    // arming; a store to the line wakes the core while it waits.
+    bool halt = monitor.armed && !monitor.triggered;
+    monitor.armed = false;
+    monitor.triggered = false;
+    monitor.waiting = halt;
 
-    Addr addr = monitor.vAddr;
-    Addr block_size = cacheLineSize();
-    Addr mask = ~(block_size - 1);
-    int size = block_size;
-
-    //The address of the next line if it crosses a cache line boundary.
-    Addr secondAddr = roundDown(addr + size - 1, block_size);
-
-    if (secondAddr > addr)
-        size = secondAddr - addr;
-
-    req->setVirt(addr, size, 0x0, dataRequestorId(),
-            tc->pcState().instAddr());
-
-    // translate to physical address
-    Fault fault = mmu->translateAtomic(req, tc, BaseMMU::Read);
-    assert(fault == NoFault);
-
-    monitor.pAddr = req->getPaddr() & mask;
-    monitor.waiting = true;
-
-    DPRINTF(Mwait, "[tid:%d] mwait called (vAddr=0x%lx, line's paddr=0x%lx)\n",
-            tid, monitor.vAddr, monitor.pAddr);
+    DPRINTF(Mwait, "[tid:%d] mwait %s (vAddr=0x%lx, line's paddr=0x%lx)\n",
+            tid, halt ? "halts" : "does not halt", monitor.vAddr,
+            monitor.pAddr);
+    return halt;
 }
 
 void
@@ -789,20 +776,36 @@ AddressMonitor::AddressMonitor()
 {
     armed = false;
     waiting = false;
-    gotWakeup = false;
+    triggered = false;
+}
+
+void
+AddressMonitor::arm(Addr vaddr, Addr line_paddr)
+{
+    armed = true;
+    triggered = false;
+    waiting = false;
+    vAddr = vaddr;
+    pAddr = line_paddr;
 }
 
 bool
 AddressMonitor::doMonitor(PacketPtr pkt)
 {
     assert(pkt->req->hasPaddr());
-    if (armed && waiting) {
-        if (pAddr == pkt->getAddr()) {
-            DPRINTF(Mwait, "pAddr=0x%lx invalidated: waking up core\n",
-                    pkt->getAddr());
-            waiting = false;
-            return true;
-        }
+    if (!(armed || waiting) || pAddr != pkt->getAddr())
+        return false;
+    if (armed) {
+        // A store between MONITOR and MWAIT keeps MWAIT from halting.
+        DPRINTF(Mwait, "pAddr=0x%lx invalidated: monitor triggered\n",
+                pkt->getAddr());
+        triggered = true;
+    }
+    if (waiting) {
+        DPRINTF(Mwait, "pAddr=0x%lx invalidated: waking up core\n",
+                pkt->getAddr());
+        waiting = false;
+        return true;
     }
     return false;
 }

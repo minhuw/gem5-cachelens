@@ -250,8 +250,6 @@ change_thread_state(ThreadID tid, int activate, int priority)
 void
 BaseSimpleCPU::wakeup(ThreadID tid)
 {
-    getCpuAddrMonitor(tid)->gotWakeup = true;
-
     if (threadInfo[tid]->thread->status() == ThreadContext::Suspended) {
         DPRINTF(Quiesce,"[tid:%d] Suspended Processor awoke\n", tid);
         threadInfo[tid]->thread->activate();

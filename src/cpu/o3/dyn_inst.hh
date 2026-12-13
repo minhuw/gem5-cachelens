@@ -969,19 +969,19 @@ class DynInst : public ExecContext, public RefCounted
   public:
     // monitor/mwait funtions
     void
-    armMonitor(Addr address) override
+    armMonitor(PacketPtr pkt) override
     {
-        cpu->armMonitor(threadNumber, address);
-    }
-    bool
-    mwait(PacketPtr pkt) override
-    {
-        return cpu->mwait(threadNumber, pkt);
+        cpu->armMonitor(threadNumber, pkt);
     }
     void
-    mwaitAtomic(gem5::ThreadContext *tc) override
+    armMonitorAtomic(Addr address, gem5::ThreadContext *tc) override
     {
-        return cpu->mwaitAtomic(threadNumber, tc, cpu->mmu);
+        cpu->armMonitorAtomic(threadNumber, address, tc, cpu->mmu);
+    }
+    bool
+    mwait() override
+    {
+        return cpu->mwait(threadNumber);
     }
     AddressMonitor *
     getAddrMonitor() override

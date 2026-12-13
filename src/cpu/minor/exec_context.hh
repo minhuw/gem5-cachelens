@@ -303,21 +303,22 @@ class ExecContext : public gem5::ExecContext
   public:
     // monitor/mwait funtions
     void
-    armMonitor(Addr address) override
+    armMonitor(PacketPtr pkt) override
     {
-        getCpuPtr()->armMonitor(inst->id.threadId, address);
-    }
-
-    bool
-    mwait(PacketPtr pkt) override
-    {
-        return getCpuPtr()->mwait(inst->id.threadId, pkt);
+        getCpuPtr()->armMonitor(inst->id.threadId, pkt);
     }
 
     void
-    mwaitAtomic(ThreadContext *tc) override
+    armMonitorAtomic(Addr address, ThreadContext *tc) override
     {
-        return getCpuPtr()->mwaitAtomic(inst->id.threadId, tc, thread.mmu);
+        getCpuPtr()->armMonitorAtomic(inst->id.threadId, address, tc,
+                                      thread.mmu);
+    }
+
+    bool
+    mwait() override
+    {
+        return getCpuPtr()->mwait(inst->id.threadId);
     }
 
     AddressMonitor *

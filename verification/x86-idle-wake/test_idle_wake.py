@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""X86O3CPU HLT/MWAIT wakeup regression; needs an X86 gem5 and host cc.
+"""X86 HLT/MWAIT wakeup regressions; need an X86 gem5 and host cc.
 
 Run: X86_IDLE_WAKE_GEM5='/path/to/gem5.fast' \
          python3 verification/x86-idle-wake/test_idle_wake.py
@@ -10,6 +10,12 @@ a container that mounts this checkout and the temp directory.
 An interrupt posted while IF = 0 and pending at STI; HLT / STI; MWAIT must be
 taken without halting (quiesceCycles 0). Before the fix, O3 suspended at the
 halt micro-op with the interrupt pending and never woke (limit reached).
+
+MonitorStoreTest (monitor_store.S, two-core SE, MESI_Three_Level Ruby and
+classic caches): a store to the MONITORed line between MONITOR and MWAIT
+must keep MWAIT from halting. Before the fix the monitor fired only while
+the core was already in MWAIT, so the waiter halted for good (limit
+reached); Linux's mwait_idle lost remote need_resched stores this way.
 """
 import os
 from pathlib import Path
@@ -25,32 +31,51 @@ EXIT = "'m5_exit instruction encountered'"
 LIMIT = "'simulate() limit reached'"
 
 
-def run_case(defines, workdir):
+def build_and_run(source, defines, workdir, config_args):
     guest = workdir / "guest.elf"
     subprocess.run(
         ["cc", "-m64", "-nostdlib", "-static", "-no-pie",
          "-Wl,--build-id=none,-Ttext=0x200000", f"-I{INCLUDE}"]
         + [f"-D{d}" for d in defines]
-        + [str(HERE / "idle_wake.S"), "-o", str(guest)],
+        + [str(HERE / source), "-o", str(guest)],
         check=True)
     out = workdir / "m5out"
+    config = HERE / source.replace(".S", ".py")
     result = subprocess.run(
         shlex.split(os.environ["X86_IDLE_WAKE_GEM5"])
-        + [f"--outdir={out}", str(HERE / "idle_wake.py"), str(guest)],
+        + [f"--outdir={out}", str(config), str(guest)] + config_args,
         capture_output=True, text=True, timeout=600)
-    match = re.search(r"^RESULT (.+) (-?\d+)$", result.stdout, re.M)
-    assert result.returncode == 0 and match, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
     stats = (out / "stats.txt").read_text()
 
     def stat(name):
         # Zero is not printed for stats that are their own prereq.
-        found = re.search(rf"^system\.cpu\.{name}\s+(\d+)", stats, re.M)
+        found = re.search(rf"^{re.escape(name)}\s+(\d+)", stats, re.M)
         return int(found.group(1)) if found else 0
+
+    return result.stdout, stat
+
+
+def run_case(defines, workdir):
+    stdout, stat = build_and_run("idle_wake.S", defines, workdir, [])
+    match = re.search(r"^RESULT (.+) (-?\d+)$", stdout, re.M)
+    assert match, stdout
 
     # quiesceCycles accrue when a halted thread wakes; numCycles stop
     # while it is halted.
-    return (match.group(1), int(match.group(2)), stat("quiesceCycles"),
-            stat("numCycles"))
+    return (match.group(1), int(match.group(2)),
+            stat("system.cpu.quiesceCycles"), stat("system.cpu.numCycles"))
+
+
+def run_monitor_store(case, cpu, hierarchy, workdir):
+    stdout, stat = build_and_run("monitor_store.S", [case], workdir,
+                                 [cpu, hierarchy])
+    match = re.search(r"^RESULT (.+)$", stdout, re.M)
+    assert match, stdout
+    # Simple CPUs have no quiesceCycles; a waiter that halts until the
+    # WAKE store exits after the writer's delay loop.
+    return (match.group(1), stat("simTicks"),
+            stat("board.processor.cores0.core.numCycles"))
 
 
 @unittest.skipUnless(os.environ.get("X86_IDLE_WAKE_GEM5"),
@@ -77,6 +102,44 @@ class IdleWakeTest(unittest.TestCase):
         self.assertEqual(cause, LIMIT)
         # Halted for good: far fewer than the 100k cycles of the limit.
         self.assertLess(cycles, 50_000)
+
+
+# (cpu, hierarchy): Ruby needs a timing CPU.
+MONITOR_SYSTEMS = (("o3", "ruby"), ("timing", "ruby"), ("o3", "classic"),
+                   ("timing", "classic"), ("atomic", "classic"))
+
+
+@unittest.skipUnless(os.environ.get("X86_IDLE_WAKE_GEM5"),
+                     "set X86_IDLE_WAKE_GEM5 to an X86 gem5 command")
+class MonitorStoreTest(unittest.TestCase):
+    def case(self, case, cpu, hierarchy):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_monitor_store(case, cpu, hierarchy, Path(tmp))
+
+    def test_store_before_mwait_prevents_halt(self):
+        for cpu, hierarchy in MONITOR_SYSTEMS:
+            with self.subTest(cpu=cpu, hierarchy=hierarchy):
+                self.assertEqual(self.case("STORE", cpu, hierarchy)[0], EXIT)
+
+    def test_store_wakes_mwait(self):
+        for cpu, hierarchy in MONITOR_SYSTEMS:
+            with self.subTest(cpu=cpu, hierarchy=hierarchy):
+                cause, ticks, _ = self.case("WAKE", cpu, hierarchy)
+                self.assertEqual(cause, EXIT)
+                # Halted in MWAIT until the store after the writer's 10k
+                # iteration delay (~10 us at 1 GHz); no halt exits < 1 us.
+                self.assertGreater(ticks, 5_000_000)
+
+    def test_mwait_halts_without_store(self):
+        # NOSTORE: nothing triggers the monitor. REARM: the store came
+        # before a second MONITOR, which clears the trigger.
+        for case in ("NOSTORE", "REARM"):
+            for cpu, hierarchy in MONITOR_SYSTEMS:
+                with self.subTest(case=case, cpu=cpu, hierarchy=hierarchy):
+                    cause, _, cycles = self.case(case, cpu, hierarchy)
+                    self.assertEqual(cause, LIMIT)
+                    # Halted for good: far fewer than the limit's 100k.
+                    self.assertLess(cycles, 50_000)
 
 
 if __name__ == "__main__":

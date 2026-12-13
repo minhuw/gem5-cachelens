@@ -410,21 +410,21 @@ class SimpleExecContext : public ExecContext
     }
 
     void
-    armMonitor(Addr address) override
+    armMonitor(PacketPtr pkt) override
     {
-        cpu->armMonitor(thread->threadId(), address);
-    }
-
-    bool
-    mwait(PacketPtr pkt) override
-    {
-        return cpu->mwait(thread->threadId(), pkt);
+        cpu->armMonitor(thread->threadId(), pkt);
     }
 
     void
-    mwaitAtomic(ThreadContext *tc) override
+    armMonitorAtomic(Addr address, ThreadContext *tc) override
     {
-        cpu->mwaitAtomic(thread->threadId(), tc, thread->mmu);
+        cpu->armMonitorAtomic(thread->threadId(), address, tc, thread->mmu);
+    }
+
+    bool
+    mwait() override
+    {
+        return cpu->mwait(thread->threadId());
     }
 
     AddressMonitor *

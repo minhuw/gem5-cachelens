@@ -71,6 +71,7 @@ class ThreadContext;
 struct AddressMonitor
 {
     AddressMonitor();
+    void arm(Addr vaddr, Addr line_paddr);
     bool doMonitor(PacketPtr pkt);
 
     bool armed;
@@ -78,7 +79,7 @@ struct AddressMonitor
     Addr pAddr;
     uint64_t val;
     bool waiting;   // 0=normal, 1=mwaiting
-    bool gotWakeup;
+    bool triggered; // the armed line was written before MWAIT
 };
 
 class CPUProgressEvent : public Event
@@ -676,9 +677,10 @@ class BaseCPU : public ClockedObject
     std::vector<AddressMonitor> addressMonitor;
 
   public:
-    void armMonitor(ThreadID tid, Addr address);
-    bool mwait(ThreadID tid, PacketPtr pkt);
-    void mwaitAtomic(ThreadID tid, ThreadContext *tc, BaseMMU *mmu);
+    void armMonitor(ThreadID tid, PacketPtr pkt);
+    void armMonitorAtomic(ThreadID tid, Addr address, ThreadContext *tc,
+                          BaseMMU *mmu);
+    bool mwait(ThreadID tid);
     AddressMonitor *
     getCpuAddrMonitor(ThreadID tid)
     {

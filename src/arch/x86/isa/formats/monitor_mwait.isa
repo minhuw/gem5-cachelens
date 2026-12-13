@@ -12,7 +12,12 @@ output header {{
         MonitorInst(const char *_mnemonic, ExtMachInst _machInst,
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
-        { }
+        {
+            // Not on a wrong path or ahead of an older MWAIT: arming
+            // clears the trigger a store may have set for that MWAIT.
+            flags[IsLoad] = 1;
+            flags[IsNonSpeculative] = 1;
+        }
 
         std::string generateDisassembly(Addr pc,
                 const loader::SymbolTable *symtab) const override;
@@ -31,12 +36,37 @@ output decoder {{
     }
 }};
 
+// MONITOR is ordered as a load and checked like a byte load of DS:RAX
+// (SDM). The timing CPUs arm the monitor with the line of that load, so a
+// store hitting it before MWAIT triggers the monitor; code is the atomic
+// execute.
+def template MonitorInitiateAcc {{
+    Fault %(class_name)s::initiateAcc(ExecContext * xc,
+            trace::InstRecord * traceData) const
+    {
+        %(op_decl)s;
+        %(op_rd)s;
+        return initiateMemRead(xc, traceData, Rax, 1, 0);
+    }
+}};
+
+def template MonitorCompleteAcc {{
+    Fault %(class_name)s::completeAcc(PacketPtr pkt, ExecContext *xc,
+            trace::InstRecord *traceData) const
+    {
+        xc->armMonitor(pkt);
+        return NoFault;
+    }
+}};
+
 def format MonitorInst(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'MonitorInst', code, opt_flags)
-    header_output = BasicDeclare.subst(iop)
+    header_output = MwaitDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = BasicExecute.subst(iop)
+    exec_output += MonitorInitiateAcc.subst(iop)
+    exec_output += MonitorCompleteAcc.subst(iop)
 }};
 
 
@@ -76,7 +106,7 @@ def template MwaitCompleteAcc {{
             trace::InstRecord *traceData) const
     {
         MicroHalt hltObj(machInst, mnemonic, 0x0);
-        if(xc->mwait(pkt)) {
+        if(xc->mwait()) {
             hltObj.execute(xc, traceData);
         }
         return NoFault;
@@ -93,7 +123,10 @@ output header {{
                 OpClass __opClass) :
             X86ISA::X86StaticInst(_mnemonic, _machInst, __opClass)
         {
+            // It consumes the monitor's arming and may halt, so it runs
+            // after MONITOR completes and never on a wrong path.
             flags[IsLoad] = 1;
+            flags[IsNonSpeculative] = 1;
         }
 
         std::string generateDisassembly(Addr pc,

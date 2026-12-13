@@ -346,13 +346,13 @@ class CheckerCPU : public BaseCPU, public ExecContext
     }
 
     // monitor/mwait funtions
-    void armMonitor(Addr address) override { BaseCPU::armMonitor(0, address); }
-    bool mwait(PacketPtr pkt) override { return BaseCPU::mwait(0, pkt); }
+    void armMonitor(PacketPtr pkt) override { BaseCPU::armMonitor(0, pkt); }
+    bool mwait() override { return BaseCPU::mwait(0); }
 
     void
-    mwaitAtomic(ThreadContext *tc) override
+    armMonitorAtomic(Addr address, ThreadContext *tc) override
     {
-        return BaseCPU::mwaitAtomic(0, tc, thread->mmu);
+        BaseCPU::armMonitorAtomic(0, address, tc, thread->mmu);
     }
 
     AddressMonitor *
