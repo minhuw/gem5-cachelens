@@ -8,8 +8,16 @@ X86_IDLE_WAKE_GEM5 is a command prefix (shlex-split), so it may wrap gem5 in
 a container that mounts this checkout and the temp directory.
 
 An interrupt posted while IF = 0 and pending at STI; HLT / STI; MWAIT must be
-taken without halting (quiesceCycles 0). Before the fix, O3 suspended at the
-halt micro-op with the interrupt pending and never woke (limit reached).
+taken without halting (quiesceCycles 0), on O3, Timing and Atomic CPUs.
+Before the fix, O3 suspended at the halt micro-op with the interrupt pending
+and never woke (limit reached); the simple CPUs took the interrupt between
+STI and the halt (no STI interrupt shadow) and halted on its return.
+
+ACCEPTED (O3): commit accepts an interrupt right after STI (the squash after
+an STI that re-enables one masked before it was taken). Without the STI
+shadow and with a speculative MWAIT, the refetched MWAIT suspended the core
+before the trap squash (a lost NIC MSI-X in Linux mwait_idle); with only a
+non-speculative MWAIT, the interrupt returned to MWAIT, which halted.
 
 MonitorStoreTest (monitor_store.S, two-core SE, MESI_Three_Level Ruby and
 classic caches): a store to the MONITORed line between MONITOR and MWAIT
@@ -56,13 +64,13 @@ def build_and_run(source, defines, workdir, config_args):
     return result.stdout, stat
 
 
-def run_case(defines, workdir):
-    stdout, stat = build_and_run("idle_wake.S", defines, workdir, [])
+def run_case(defines, workdir, cpu="o3"):
+    stdout, stat = build_and_run("idle_wake.S", defines, workdir, [cpu])
     match = re.search(r"^RESULT (.+) (-?\d+)$", stdout, re.M)
     assert match, stdout
 
-    # quiesceCycles accrue when a halted thread wakes; numCycles stop
-    # while it is halted.
+    # quiesceCycles (O3 only) accrue when a halted thread wakes; numCycles
+    # stop while it is halted.
     return (match.group(1), int(match.group(2)),
             stat("system.cpu.quiesceCycles"), stat("system.cpu.numCycles"))
 
@@ -80,30 +88,47 @@ def run_monitor_store(case, cpu, hierarchy, workdir):
             stat("board.processor.cores0.core.mwaitTriggered"))
 
 
+# CPUs of the bare-metal idle_wake.S cases (classic caches).
+IDLE_CPUS = ("o3", "timing", "atomic")
+
+
 @unittest.skipUnless(os.environ.get("X86_IDLE_WAKE_GEM5"),
                      "set X86_IDLE_WAKE_GEM5 to an X86 gem5 command")
 class IdleWakeTest(unittest.TestCase):
-    def case(self, *defines):
+    def case(self, *defines, cpu="o3"):
         with tempfile.TemporaryDirectory() as tmp:
-            return run_case(defines, Path(tmp))
+            return run_case(defines, Path(tmp), cpu)
 
     def test_pending_interrupt_prevents_halt(self):
-        for idle in ("HLT", "MWAIT"):
-            with self.subTest(idle=idle):
-                self.assertEqual(self.case(idle)[:3], (EXIT, 0, 0))
+        for cpu in IDLE_CPUS:
+            for idle in ("HLT", "MWAIT"):
+                with self.subTest(cpu=cpu, idle=idle):
+                    cause, code, quiesce, cycles = self.case(idle, cpu=cpu)
+                    self.assertEqual((cause, code, quiesce), (EXIT, 0, 0))
+                    # Not halted until the SLEEP cases' 4 us timer.
+                    self.assertLess(cycles, 4_000)
+
+    def test_accepted_interrupt_is_taken_after_mwait(self):
+        self.assertEqual(self.case("ACCEPTED")[:3], (EXIT, 0, 0))
 
     def test_interrupt_wakes_halted_core(self):
-        for idle in ("HLT", "MWAIT"):
-            with self.subTest(idle=idle):
-                cause, code, quiesce, _ = self.case(idle, "SLEEP")
-                self.assertEqual((cause, code), (EXIT, 0))
-                self.assertGreater(quiesce, 0)
+        for cpu in IDLE_CPUS:
+            for idle in ("HLT", "MWAIT"):
+                with self.subTest(cpu=cpu, idle=idle):
+                    cause, code, quiesce, cycles = self.case(idle, "SLEEP",
+                                                             cpu=cpu)
+                    self.assertEqual((cause, code), (EXIT, 0))
+                    if cpu == "o3":
+                        self.assertGreater(quiesce, 0)
 
     def test_masked_pending_interrupt_halts(self):
-        cause, _, _, cycles = self.case("MASKED")
-        self.assertEqual(cause, LIMIT)
-        # Halted for good: far fewer than the 100k cycles of the limit.
-        self.assertLess(cycles, 50_000)
+        for cpu in IDLE_CPUS:
+            with self.subTest(cpu=cpu):
+                cause, _, _, cycles = self.case("MASKED", cpu=cpu)
+                self.assertEqual(cause, LIMIT)
+                # Halted for good: far fewer than the 100k cycles of the
+                # limit.
+                self.assertLess(cycles, 50_000)
 
 
 # (cpu, hierarchy): Ruby needs a timing CPU.

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """gem5 config: run one idle_wake.S case on a bare-metal x86 system.
 
-Usage: gem5 idle_wake.py ELF
-Runs X86O3CPU, prints 'RESULT <exit cause> <code>' and dumps stats.txt.
+Usage: gem5 idle_wake.py ELF [o3|timing|atomic]
+Runs that CPU (default X86O3CPU), prints 'RESULT <exit cause> <code>' and
+dumps stats.txt.
 """
 
 import sys
@@ -17,8 +18,10 @@ from m5.objects import (
     System,
     SystemXBar,
     VoltageDomain,
+    X86AtomicSimpleCPU,
     X86FsWorkload,
     X86O3CPU,
+    X86TimingSimpleCPU,
 )
 
 
@@ -34,12 +37,13 @@ def l1():
     )
 
 
-(guest,) = sys.argv[1:]
+guest, cpu = (sys.argv[1:] + ["o3"])[:2]
 system = System(
-    mem_mode="timing",
+    mem_mode="atomic" if cpu == "atomic" else "timing",
     mem_ranges=[AddrRange("64MiB")],
     clk_domain=SrcClockDomain(clock="1GHz", voltage_domain=VoltageDomain()),
-    cpu=X86O3CPU(),
+    cpu={"o3": X86O3CPU, "timing": X86TimingSimpleCPU,
+         "atomic": X86AtomicSimpleCPU}[cpu](),
     bus=SystemXBar(),
 )
 system.system_port = system.bus.cpu_side_ports

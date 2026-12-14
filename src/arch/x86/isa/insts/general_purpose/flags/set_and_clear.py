@@ -67,6 +67,10 @@ def macroop CMC {
 };
 
 def macroop STI {
+    # Interrupts STI enables are recognized only after the next instruction
+    # (SDM STI): STI; HLT and STI; MWAIT take a pending one after the halt,
+    # which then does not halt, instead of returning to it.
+    .interrupt_shadow
     rflags t1, dataSize=8
 
     # Extract the IOPL.
@@ -114,6 +118,7 @@ setBitInT2:
 };
 
 def macroop STI_REAL {
+    .interrupt_shadow
     rflags t1, dataSize=8
     limm t2, "IFBit", dataSize=8
     or t1, t1, t2, dataSize=8

@@ -635,7 +635,11 @@ AtomicSimpleCPU::tick()
         updateCycleCounters(BaseCPU::CPU_STATE_ON);
 
         if (!curStaticInst || !curStaticInst->isDelayedCommit()) {
-            checkForInterrupts();
+            // Not while an instruction that spans fetches is decoded
+            // (curStaticInst is null then): its boundary was checked
+            // where its fetch began, which an STI shadow may skip.
+            if (!t_info.stayAtPC)
+                checkForInterrupts();
             checkPcEventQueue();
         }
 

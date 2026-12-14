@@ -142,6 +142,8 @@ let {{
             self.serialize_before = True
         def serializeAfter(self):
             self.serialize_after = True
+        def interruptShadow(self):
+            self.interrupt_shadow = True
 
         def function_call(self):
             self.function_call = True
@@ -160,6 +162,7 @@ let {{
                 "adjust_disp" : self.adjustDisp,
                 "serialize_before" : self.serializeBefore,
                 "serialize_after" : self.serializeAfter,
+                "interrupt_shadow" : self.interruptShadow,
                 "function_call" : self.function_call,
                 "function_return" : self.function_return,
                 "control_direct" : self.control_direct,
@@ -180,6 +183,7 @@ let {{
             '''
             self.serialize_before = False
             self.serialize_after = False
+            self.interrupt_shadow = False
             self.function_call = False
             self.function_return = False
             self.control_direct = False
@@ -225,6 +229,11 @@ let {{
                     if self.serialize_after:
                         flags.append("IsSerializing")
                         flags.append("IsSerializeAfter")
+                    # The CPUs take no interrupt after a delayed-commit
+                    # microop, so none is recognized until the next
+                    # instruction completes.
+                    if self.interrupt_shadow:
+                        flags.append("IsDelayedCommit")
 
                     if self.function_call:
                         flags.append("IsCall")

@@ -6,7 +6,13 @@
  * default_idle/mwait_idle do: the core must take the interrupt instead of
  * halting. SLEEP cases idle first and let the timer wake the core. MASKED
  * halts with IF = 0 and the interrupt pending: HLT must halt (and nothing
- * wakes it). Each case exits once the handler has run.
+ * wakes it). ACCEPTED (O3): a self-IPI posts VECTOR while IF = 1 and the CLI
+ * behind it masks it before commit takes it; O3 then squashes after the STI
+ * that unmasks it. The STI shadow defers it past MWAIT, which does not halt.
+ * Without the shadow commit accepted it at once (IRR to ISR), and the MWAIT
+ * halted: a speculative one, refetched before the trap squash, with VECTOR
+ * in service; a non-speculative one on the interrupt's return.
+ * Each case exits once the handler has run.
  */
 
 #include <gem5/asm/generic/m5ops.h>
@@ -39,7 +45,8 @@ _start:
     movl $0xb, 0x3e0(%rbx)          # timer divide by 1
     movl $VECTOR, 0x320(%rbx)       # LVT timer: one-shot, unmasked
 
-#if defined(SLEEP)
+#if defined(ACCEPTED)
+#elif defined(SLEEP)
     movl $4000, 0x380(%rbx)         # fires after the core has halted
 #else
     movl $1, 0x380(%rbx)
@@ -49,6 +56,25 @@ _start:
 
 #if defined(MASKED)
     hlt
+#elif defined(ACCEPTED)
+    mov monitored_line(%rip), %edx  # MWAIT's load hits in L1
+    sti
+    movl $(VECTOR | (1 << 18)), 0x300(%rbx)  # self-IPI while IF = 1
+    cli                             # executes after the ICR write lands
+    jmp 2f
+    # STI; MWAIT end a 64-byte fetch block: fetch has moved on to the wait
+    # loop when commit squashes after STI, so refetching MWAIT takes an
+    # I-cache access, and commit accepts the interrupt meanwhile.
+.balign 64
+2:  .fill 42, 1, 0x90
+    lea monitored_line(%rip), %rax  # 7 bytes
+    xor %ecx, %ecx
+    xor %edx, %edx
+    monitor
+    xor %eax, %eax
+    xor %ecx, %ecx
+    sti
+    mwait
 #elif defined(HLT)
     sti
     hlt
