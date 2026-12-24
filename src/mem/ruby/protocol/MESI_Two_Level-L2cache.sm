@@ -232,6 +232,18 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     return State:NP;
   }
 
+  // Requester kinds of DmaLlcHistory (observation only).
+  int llcRequestKind(CoherenceRequestType type) {
+    if (type == CoherenceRequestType:DMA_WRITE ||
+        type == CoherenceRequestType:DMA_READ) { return 1; }
+    if (type == CoherenceRequestType:GETS ||
+        type == CoherenceRequestType:GET_INSTR) { return 2; }
+    if (type == CoherenceRequestType:GETX ||
+        type == CoherenceRequestType:UPGRADE) { return 3; }
+    if (type == CoherenceRequestType:PUTX) { return 4; }
+    return 5;
+  }
+
   // dma-llc-state-v1 fixed indices: only accepted stable states are legal.
   int dmaProfileState(State state) {
     if (state == State:NP) { return 0; }
@@ -447,6 +459,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
               // A hit in any way is eligible. The subset constrains only a
               // miss allocation and victim selection. Every partial fragment
               // carries a line-sized exact byte mask.
+              L2cache.noteLlcRequester(line_addr, 1,
+                                       machineIDToNodeID(in_msg.Requestor));
               if (full_line) {
                 trigger(Event:DMA_WRITE_FULL, line_addr, cache_entry, tbe);
               } else {
@@ -457,6 +471,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
               // profiling the DMA write, then retry the original request.
               L2cache.profileDdioReplacementStall();
               Addr victim := L2cache.cacheProbeInWays(line_addr, ddio_ways);
+              L2cache.noteLlcRequester(victim, 1,
+                                       machineIDToNodeID(in_msg.Requestor));
               Entry victim_entry := getCacheEntry(victim);
               if (isDirty(victim_entry)) {
                 trigger(Event:DDIO_Replacement, victim, victim_entry,
@@ -482,6 +498,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
           } else {
             if (L2cache.cacheAvail(line_addr)) {
               // The line is absent, but this bank has room for an L1 fill.
+              L2cache.noteLlcRequester(line_addr, llcRequestKind(in_msg.Type),
+                                       machineIDToNodeID(in_msg.Requestor));
               trigger(L1Cache_request_type_to_event(in_msg.Type, line_addr,
                                                     in_msg.Requestor,
                                                     cache_entry),
@@ -489,6 +507,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
             } else {
               // L1 traffic needs a victim before its requested line can fill.
               Addr victim := L2cache.cacheProbe(line_addr);
+              L2cache.noteLlcRequester(victim, llcRequestKind(in_msg.Type),
+                                       machineIDToNodeID(in_msg.Requestor));
               Entry L2cache_entry := getCacheEntry(victim);
               if (isDirty(L2cache_entry)) {
                 trigger(Event:L2_Replacement, victim, L2cache_entry,

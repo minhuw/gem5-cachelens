@@ -128,6 +128,16 @@ CacheMemory::setRubySystem(RubySystem* rs)
     }
 
     m_ruby_system = rs;
+    RubyDmaProbe *probe = rs->getDmaProbe();
+    m_llc_probe = m_ddio_way_part >= 0 && probe && probe->llcTracking() ?
+        probe : nullptr;
+}
+
+void
+CacheMemory::noteLlcRequester(Addr line, int kind, int version)
+{
+    if (m_llc_probe)
+        m_llc_probe->llcNote(line, kind, version);
 }
 
 void
@@ -469,6 +479,8 @@ CacheMemory::allocateInWays(Addr address, AbstractCacheEntry *entry,
         m_replacementPolicy_ptr->reset(entry->replacementData);
         m_next_invalid_way[cacheSet] = (i + 1) % ways;
 
+        if (m_llc_probe)
+            m_llc_probe->llcFill(address, i);
         return entry;
     }
     panic("allocateInWays didn't find an available entry in ways [0,%d)",
@@ -601,6 +613,8 @@ CacheMemory::allocate(Addr address, AbstractCacheEntry *entry)
                     (i + 1) % m_cache_assoc;
             }
 
+            if (m_llc_probe)
+                m_llc_probe->llcFill(address, i);
             return entry;
         }
     }
@@ -617,6 +631,8 @@ CacheMemory::deallocate(Addr address)
     uint32_t cache_set = entry->getSet();
     uint32_t way = entry->getWay();
     cacheMemoryStats.wayDeallocations[way]++;
+    if (m_llc_probe)
+        m_llc_probe->llcEvict(address, way);
     delete entry;
     m_cache[cache_set][way] = NULL;
     m_tag_index.erase(address);
@@ -875,6 +891,12 @@ CacheMemory::profileDmaLookup(bool is_read, bool hit, int state,
              "Invalid accepted DMA native state index: %d", state);
     observeDmaLookup(req, req_valid, line, name(), is_read, hit,
                      dmaStateLabels[state], local_dirty, private_owner);
+    if (m_llc_probe && !is_read) {
+        const AbstractCacheEntry *entry = hit ? lookup(line) : nullptr;
+        panic_if(hit && !entry, "DMA write hit of %#x has no entry", line);
+        m_llc_probe->llcDmaWriteLookup(line, hit,
+                                       entry ? int(entry->getWay()) : -1);
+    }
     auto &s = cacheMemoryStats;
     if (is_read) {
         s.dmaReadRequests++;

@@ -44,10 +44,17 @@ RubyDmaProbe::RubyDmaProbe(const Params &p)
       emit([this](const DmaFirstTouch::Event &e) { record(e); }),
       stats(this)
 {
+    fatal_if(!p.llc_file.empty() && p.sample_file.empty(),
+             "%s: llc_file needs sample_file", name());
     if (!p.sample_file.empty()) {
         out = simout.create(p.sample_file, true, true);
         fatal_if(!out, "%s: cannot create %s", name(), p.sample_file);
         buffer.reserve(3 << 16);
+        if (!p.llc_file.empty()) {
+            llcOut = simout.create(p.llc_file, true, true);
+            fatal_if(!llcOut, "%s: cannot create %s", name(), p.llc_file);
+            llcBuffer.reserve(5 << 16);
+        }
         registerExitCallback([this]() {
             // An exit inside a partitioned stretch leaves staged calls.
             if (staged.staging())
@@ -55,6 +62,8 @@ RubyDmaProbe::RubyDmaProbe(const Params &p)
             std::lock_guard<std::mutex> guard(recordLock);
             flush();
             out->stream()->flush();
+            if (llcOut)
+                llcOut->stream()->flush();
         });
     }
 }
@@ -68,10 +77,49 @@ RubyDmaProbe::addSource(const std::string &name)
 void
 RubyDmaProbe::dmaWrite(unsigned source, Addr addr, unsigned size)
 {
+    // The DMA sequencer holds a request's lines until this callback, so
+    // each line's last LLC write lookup is this write's: take it now,
+    // before any staging.
+    std::vector<DmaLlcWrite> outcomes;
+    if (llcOut) {
+        std::lock_guard<std::mutex> guard(llcLock);
+        const Addr mask = table.lineAddressMask();
+        for (Addr line = addr & mask; line < addr + size; line += ~mask + 1)
+            outcomes.push_back(llc.take(line));
+    }
     if (staged.staging())
-        stage(source, DmaFirstTouchStage::Write, addr, size, false, -1);
+        stage(source, DmaFirstTouchStage::Write, addr, size, false, -1,
+              std::move(outcomes));
     else
-        started(table.dmaWrite(addr, size, curTick(), emit));
+        started(table.dmaWrite(addr, size, curTick(), emit, outcomes));
+}
+
+void
+RubyDmaProbe::llcNote(Addr line, int kind, int version)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    llc.note(line, kind, version, curTick());
+}
+
+void
+RubyDmaProbe::llcFill(Addr line, int way)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    llc.fill(line, way, curTick());
+}
+
+void
+RubyDmaProbe::llcEvict(Addr line, int way)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    llc.evict(line, way, curTick());
+}
+
+void
+RubyDmaProbe::llcDmaWriteLookup(Addr line, bool hit, int way)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    llc.dmaWriteLookup(line, hit, way, curTick());
 }
 
 void
@@ -95,7 +143,8 @@ RubyDmaProbe::dmaRead(unsigned source, Addr addr, unsigned size)
 
 void
 RubyDmaProbe::stage(unsigned source, DmaFirstTouchStage::Kind kind,
-                    Addr addr, unsigned size, bool store, int port)
+                    Addr addr, unsigned size, bool store, int port,
+                    std::vector<DmaLlcWrite> outcomes)
 {
     // Each port runs on one queue thread: its staged calls need no lock.
     fatal_if(!staged.claim(source, curEventQueue()),
@@ -104,7 +153,7 @@ RubyDmaProbe::stage(unsigned source, DmaFirstTouchStage::Kind kind,
     // thread mode the appends apply nothing and take no shared lock.
     const bool eager = !inParallelMode;
     uint64_t lines = staged.append(source, kind, addr, size, curTick(), store,
-                                   port, eager, emit);
+                                   port, eager, emit, std::move(outcomes));
     if (eager)
         started(lines);
 }
@@ -173,6 +222,15 @@ RubyDmaProbe::record(const DmaFirstTouch::Event &e)
     buffer.push_back(e.line | (e.store ? 1 : 0) | (e.rewritten ? 2 : 0) |
                      (e.deviceRead ? 4 : 0) |
                      (uint64_t(e.port & 0xffff) << 48));
+    if (llcOut) {
+        const DmaLlcWrite &w = e.llc;
+        llcBuffer.push_back(w.lookup);
+        llcBuffer.push_back(w.a);
+        llcBuffer.push_back(w.b);
+        llcBuffer.push_back(e.line | w.outcome);
+        llcBuffer.push_back(uint64_t(w.clsA) | (uint64_t(w.clsB) << 16) |
+                            (uint64_t(uint8_t(w.way)) << 32));
+    }
     if (buffer.size() >= (3 << 16))
         flush();
 }
@@ -186,6 +244,13 @@ RubyDmaProbe::flush()
                          buffer.size() * sizeof(uint64_t));
     fatal_if(!*out->stream(), "%s: sample write failed", name());
     buffer.clear();
+    if (llcOut) {
+        llcOut->stream()->write(
+            reinterpret_cast<const char *>(llcBuffer.data()),
+            llcBuffer.size() * sizeof(uint64_t));
+        fatal_if(!*llcOut->stream(), "%s: LLC record write failed", name());
+        llcBuffer.clear();
+    }
 }
 
 RubyDmaProbe::ProbeStats::ProbeStats(statistics::Group *parent)

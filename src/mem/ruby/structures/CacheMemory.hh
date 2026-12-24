@@ -68,6 +68,8 @@ namespace gem5
 namespace ruby
 {
 
+class RubyDmaProbe;
+
 class CacheMemory : public SimObject
 {
     friend class CacheMemoryTest;
@@ -107,6 +109,12 @@ class CacheMemory : public SimObject
 
     // Number of NIC DDIO allocation ways (-1 = NIC-write no allocation).
     int getDDIOWayPart() const { return m_ddio_way_part; }
+
+    // Observation only: the requester (kind, see DmaLlcHistory, and its
+    // machine version) of the protocol event the controller is about to
+    // trigger on line. Recorded only when this is a DDIO LLC and the
+    // Ruby system's DMA probe tracks the LLC.
+    void noteLlcRequester(Addr line, int kind, int version);
 
     // Returns a NULL entry that acts as a placeholder for invalid lines
     AbstractCacheEntry*
@@ -238,6 +246,8 @@ class CacheMemory : public SimObject
     bool m_use_occupancy;
 
     RubySystem *m_ruby_system = nullptr;
+    /** The DMA probe, when it tracks this (DDIO LLC) cache. */
+    RubyDmaProbe *m_llc_probe = nullptr;
 
     Addr
     makeLineAddress(Addr addr) const

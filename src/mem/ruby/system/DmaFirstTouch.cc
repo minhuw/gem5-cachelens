@@ -54,19 +54,24 @@ DmaFirstTouch::stripe(Addr line)
 }
 
 unsigned
-DmaFirstTouch::dmaWrite(Addr addr, unsigned size, Tick now, const Emit &emit)
+DmaFirstTouch::dmaWrite(Addr addr, unsigned size, Tick now, const Emit &emit,
+                        const std::vector<DmaLlcWrite> &llc)
 {
     unsigned started = 0;
+    size_t n = 0;
     for (Addr line = addr & lineMask; line < addr + size;
-         line += ~lineMask + 1) {
+         line += ~lineMask + 1, ++n) {
+        assert(llc.empty() || n < llc.size());
+        const DmaLlcWrite outcome = llc.empty() ? DmaLlcWrite{} : llc[n];
         Stripe &s = stripe(line);
         std::lock_guard<std::mutex> guard(s.lock);
         auto it = s.lines.find(line);
         if (it != s.lines.end()) {
-            emit({it->second, now, line, false, true, -1});
-            it->second = now;
+            emit({it->second.dma, now, line, false, true, -1, false,
+                  it->second.llc});
+            it->second = {now, outcome};
         } else if (count.load() < maxLines) {
-            s.lines.emplace(line, now);
+            s.lines.emplace(line, Line{now, outcome});
             ++count;
         } else {
             ++dropped;
@@ -88,7 +93,8 @@ DmaFirstTouch::access(Addr addr, unsigned size, Tick now, bool store,
         auto it = s.lines.find(line);
         if (it == s.lines.end())
             continue;
-        emit({it->second, now, line, store, false, port});
+        emit({it->second.dma, now, line, store, false, port, false,
+              it->second.llc});
         s.lines.erase(it);
         --count;
     }
@@ -105,7 +111,8 @@ DmaFirstTouch::deviceRead(Addr addr, unsigned size, Tick now,
         auto it = s.lines.find(line);
         if (it == s.lines.end())
             continue;
-        emit({it->second, now, line, false, false, -1, true});
+        emit({it->second.dma, now, line, false, false, -1, true,
+              it->second.llc});
         s.lines.erase(it);
         --count;
     }
@@ -167,7 +174,8 @@ DmaFirstTouchStage::claim(unsigned source, const void *thread)
 uint64_t
 DmaFirstTouchStage::append(unsigned source, Kind kind, Addr addr,
                            unsigned size, Tick tick, bool store, int port,
-                           bool eager, const DmaFirstTouch::Emit &emit)
+                           bool eager, const DmaFirstTouch::Emit &emit,
+                           std::vector<DmaLlcWrite> llc)
 {
     panic_if(!active, "DMA first-touch append while not staging");
     uint64_t started = 0;
@@ -180,7 +188,8 @@ DmaFirstTouchStage::append(unsigned source, Kind kind, Addr addr,
     panic_if(!s.ops.empty() && tick < s.ops.back().tick,
              "DMA first-touch source %s went back in time", s.name);
     s.ops.push_back({tick, s.seq++, addr, size, port, epoch, kind, store,
-                     kind == Access && table.tracksUnlocked(addr, size)});
+                     kind == Access && table.tracksUnlocked(addr, size),
+                     std::move(llc)});
     return started;
 }
 
@@ -223,7 +232,7 @@ DmaFirstTouchStage::apply(Tick before, const DmaFirstTouch::Emit &emit)
             if (op.kind == Access && op.epoch == epoch && !op.tracked &&
                 !writes(op))
                 continue;
-            batch.push_back({op.tick, s.rank, op.seq, op});
+            batch.push_back({op.tick, s.rank, op.seq, std::move(s.ops[n])});
         }
         s.ops.erase(s.ops.begin(), s.ops.begin() + n);
     }
@@ -238,7 +247,8 @@ DmaFirstTouchStage::apply(Tick before, const DmaFirstTouch::Emit &emit)
     for (const Ranked &r : batch) {
         const Op &op = r.op;
         if (op.kind == Write)
-            started += table.dmaWrite(op.addr, op.size, op.tick, emit);
+            started += table.dmaWrite(op.addr, op.size, op.tick, emit,
+                                      op.llc);
         else if (op.kind == Access)
             table.access(op.addr, op.size, op.tick, op.store, op.port, emit);
         else

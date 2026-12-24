@@ -15,3 +15,8 @@ class RubyDmaProbe(SimObject):
     sample_file = Param.String(
         "", "binary W sample file in the output directory ('' = none)"
     )
+    llc_file = Param.String(
+        "",
+        "binary LLC outcome file of the W samples, one record per "
+        "sample_file record ('' = none; needs sample_file)",
+    )

@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "base/types.hh"
+#include "mem/ruby/system/DmaLlcHistory.hh"
 
 namespace gem5
 {
@@ -65,13 +66,19 @@ class DmaFirstTouch
         bool rewritten;
         int port;
         bool deviceRead = false;
+        // The LLC outcome of the DMA write that started the clock
+        // (outcome None unless the probe tracks the LLC).
+        DmaLlcWrite llc = {};
     };
     using Emit = std::function<void(const Event &)>;
 
     DmaFirstTouch(unsigned line_bytes, uint64_t max_lines);
 
-    /** Returns the number of lines that started a clock. */
-    unsigned dmaWrite(Addr addr, unsigned size, Tick now, const Emit &emit);
+    /** Returns the number of lines that started a clock. llc, if not
+     * empty, holds one LLC outcome per line of [addr, addr + size), in
+     * address order; each tracked line keeps its own. */
+    unsigned dmaWrite(Addr addr, unsigned size, Tick now, const Emit &emit,
+                      const std::vector<DmaLlcWrite> &llc = {});
     void access(Addr addr, unsigned size, Tick now, bool store, int port,
                 const Emit &emit);
     void deviceRead(Addr addr, unsigned size, Tick now, const Emit &emit);
@@ -86,10 +93,15 @@ class DmaFirstTouch
 
   private:
     static constexpr unsigned Stripes = 64;
+    struct Line
+    {
+        Tick dma;
+        DmaLlcWrite llc;
+    };
     struct Stripe
     {
         std::mutex lock;
-        std::unordered_map<Addr, Tick> lines;
+        std::unordered_map<Addr, Line> lines;
     };
 
     Stripe &stripe(Addr line);
@@ -135,7 +147,8 @@ class DmaFirstTouchStage
      * the lines that applied DMA writes started. */
     uint64_t append(unsigned source, Kind kind, Addr addr, unsigned size,
                     Tick tick, bool store, int port, bool eager,
-                    const DmaFirstTouch::Emit &emit);
+                    const DmaFirstTouch::Emit &emit,
+                    std::vector<DmaLlcWrite> llc = {});
     /** Applies every staged operation below before (all queues stopped).
      * Returns the lines DMA writes started. */
     uint64_t apply(Tick before, const DmaFirstTouch::Emit &emit);
@@ -154,6 +167,7 @@ class DmaFirstTouchStage
         Kind kind;
         bool store;
         bool tracked;
+        std::vector<DmaLlcWrite> llc;  // Write only, see dmaWrite
     };
     struct alignas(64) Source
     {

@@ -34,6 +34,7 @@
 #include <tuple>
 #include <vector>
 
+#include "base/gtest/logging.hh"
 #include "mem/ruby/system/DmaFirstTouch.hh"
 
 using namespace gem5;
@@ -131,6 +132,91 @@ TEST(DmaFirstTouch, DeviceReadCensorsAndDrops)
     EXPECT_EQ(r.events.size(), 2);
 }
 
+TEST(DmaFirstTouch, EventCarriesTheLlcOutcomeOfItsWrite)
+{
+    DmaFirstTouch table(64, 16);
+    Recorder r;
+    DmaLlcWrite first, second, other;
+    first.lookup = 4;
+    first.outcome = DmaLlcWrite::Miss;
+    other.lookup = 5;
+    other.outcome = DmaLlcWrite::Hit;
+    second.lookup = 20;
+    second.outcome = DmaLlcWrite::Hit;
+    table.dmaWrite(0x2000, 128, 10, r.emit(), {first, other});
+    table.dmaWrite(0x2000, 64, 30, r.emit(), {second});
+    table.access(0x2000, 128, 40, false, 1, r.emit());
+    ASSERT_EQ(r.events.size(), 3);
+    EXPECT_TRUE(r.events[0].rewritten);       // the first write's clock
+    EXPECT_EQ(r.events[0].llc.lookup, 4);
+    EXPECT_EQ(r.events[1].line, 0x2000);      // the rewrite's clock
+    EXPECT_EQ(r.events[1].llc.lookup, 20);
+    EXPECT_EQ(r.events[2].line, 0x2040);
+    EXPECT_EQ(r.events[2].llc.lookup, 5);
+    // Without outcomes, nothing is attached.
+    table.dmaWrite(0x3000, 64, 50, r.emit());
+    table.deviceRead(0x3000, 64, 60, r.emit());
+    ASSERT_EQ(r.events.size(), 4);
+    EXPECT_EQ(r.events[3].llc.outcome, DmaLlcWrite::None);
+    EXPECT_EQ(r.events[3].llc.lookup, 0);
+}
+
+TEST(DmaLlcHistory, HitCarriesTheFillMissTheEviction)
+{
+    using H = DmaLlcHistory;
+    H h;
+    // Never in the LLC: a miss without history.
+    h.dmaWriteLookup(0x40, false, -1, 5);
+    DmaLlcWrite w = h.take(0x40);
+    EXPECT_EQ(w.outcome, DmaLlcWrite::Miss);
+    EXPECT_EQ(w.lookup, 5);
+    EXPECT_EQ(w.a, 0);
+    EXPECT_EQ(w.clsA, H::Never);
+    EXPECT_EQ(w.way, -1);
+    EXPECT_EQ(h.take(0x40).outcome, DmaLlcWrite::None);  // taken once
+    // DMA fill in an IO way (noted in the same tick), then a hit.
+    h.note(0x40, H::Dma, 1, 6);
+    h.fill(0x40, 1, 6);
+    h.dmaWriteLookup(0x40, true, 1, 9);
+    w = h.take(0x40);
+    EXPECT_EQ(w.outcome, DmaLlcWrite::Hit);
+    EXPECT_EQ(w.way, 1);
+    EXPECT_EQ(w.a, 6);
+    EXPECT_EQ(w.clsA, H::requesterClass(H::Dma, 1));
+    EXPECT_EQ(w.b, 0);
+    // Core 5's read fill evicts it as a victim; the next write misses.
+    h.note(0x40, H::CoreRead, 5, 12);
+    h.evict(0x40, 1, 12);
+    h.dmaWriteLookup(0x40, false, -1, 20);
+    w = h.take(0x40);
+    EXPECT_EQ(w.outcome, DmaLlcWrite::Miss);
+    EXPECT_EQ(w.a, 12);
+    EXPECT_EQ(w.clsA, H::requesterClass(H::CoreRead, 5));
+    EXPECT_EQ(w.way, 1);
+    EXPECT_EQ(w.b, 6);
+    EXPECT_EQ(w.clsB, H::requesterClass(H::Dma, 1));
+    // A stale note (its trigger stalled at tick 21) is not taken at 30.
+    h.note(0x40, H::CoreStore, 2, 21);
+    h.fill(0x40, 7, 30);
+    h.dmaWriteLookup(0x40, true, 7, 31);
+    w = h.take(0x40);
+    EXPECT_EQ(w.clsA, H::Unnoted);
+    EXPECT_EQ(w.b, 12);
+    EXPECT_EQ(w.clsB, H::requesterClass(H::CoreRead, 5));
+    EXPECT_EQ(h.lines(), 1);
+}
+
+TEST(DmaLlcHistory, BrokenResidencyFailsLoudly)
+{
+    DmaLlcHistory h;
+    EXPECT_THROW(h.evict(0x80, 0, 1), GTestException);
+    h.fill(0x80, 3, 2);
+    EXPECT_THROW(h.fill(0x80, 3, 3), GTestException);
+    EXPECT_THROW(h.dmaWriteLookup(0x80, false, -1, 4), GTestException);
+    EXPECT_THROW(h.dmaWriteLookup(0x80, true, 2, 4), GTestException);
+    EXPECT_THROW(h.dmaWriteLookup(0xc0, true, 2, 4), GTestException);
+}
+
 namespace
 {
 
@@ -150,9 +236,28 @@ bool
 same(const DmaFirstTouch::Event &a, const DmaFirstTouch::Event &b)
 {
     return std::tie(a.dma, a.end, a.line, a.store, a.rewritten, a.port,
-                    a.deviceRead) ==
+                    a.deviceRead, a.llc.lookup, a.llc.a, a.llc.outcome) ==
            std::tie(b.dma, b.end, b.line, b.store, b.rewritten, b.port,
-                    b.deviceRead);
+                    b.deviceRead, b.llc.lookup, b.llc.a, b.llc.outcome);
+}
+
+// A distinct LLC outcome per line of a write: it must reach the event of
+// that line's clock, whatever the staging.
+std::vector<DmaLlcWrite>
+llcOf(const Op &op)
+{
+    std::vector<DmaLlcWrite> llc;
+    if (op.kind != Kind::Write)
+        return llc;
+    for (Addr line = op.addr & ~Addr(63); line < op.addr + op.size;
+         line += 64) {
+        DmaLlcWrite w;
+        w.lookup = op.tick * 8 + llc.size() + 1;
+        w.a = line;
+        w.outcome = op.tick % 2 ? DmaLlcWrite::Hit : DmaLlcWrite::Miss;
+        llc.push_back(w);
+    }
+    return llc;
 }
 
 const std::vector<std::string> names = {"sys.cpu2.l1", "sys.dma", "sys.cpu0.l1",
@@ -204,7 +309,7 @@ struct StagedRun
     {
         started += stage.append(ids[op.source], op.kind, op.addr, op.size,
                                 op.tick, op.store, int(op.source), eager,
-                                emit);
+                                emit, llcOf(op));
     }
 };
 
@@ -227,7 +332,8 @@ reference(const std::vector<std::vector<Op>> &ops, uint64_t &started)
     for (const auto &entry : all) {
         const Op &op = std::get<3>(entry);
         if (op.kind == Kind::Write)
-            started += table.dmaWrite(op.addr, op.size, op.tick, r.emit());
+            started += table.dmaWrite(op.addr, op.size, op.tick, r.emit(),
+                                      llcOf(op));
         else if (op.kind == Kind::Access)
             table.access(op.addr, op.size, op.tick, op.store, int(op.source),
                          r.emit());

@@ -37,6 +37,7 @@
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/ruby/system/DmaFirstTouch.hh"
+#include "mem/ruby/system/DmaLlcHistory.hh"
 #include "params/RubyDmaProbe.hh"
 #include "sim/partition_participant.hh"
 #include "sim/sim_object.hh"
@@ -56,6 +57,13 @@ namespace ruby
  * by DMA before any CPU access, bit 2 read by device DMA before any CPU
  * access) | port << 48.
  *
+ * With llc_file, the DDIO LLC banks also report every fill, eviction,
+ * requester note and DMA write lookup (llc*), and each record above gets
+ * a record in llc_file, in the same order, of 5 x uint64: LLC lookup tick
+ * (0: no lookup seen), tick a, tick b, line | outcome (0 none, 1 miss,
+ * 2 hit), clsA | clsB << 16 | uint8(way) << 32 (DmaLlcWrite). Off, the
+ * banks report nothing and nothing else changes.
+ *
  * While the run is partitioned (fenced or thread), every port's calls are
  * staged (DmaFirstTouchStage) and applied in (tick, port, sequence) order
  * at each fence, before each stats dump and at the end, so both modes
@@ -74,6 +82,13 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
                    int port);
     void dmaRead(unsigned source, Addr addr, unsigned size);
 
+    /** Whether the LLC is tracked (llc_file set). */
+    bool llcTracking() const { return llcOut != nullptr; }
+    void llcNote(Addr line, int kind, int version);
+    void llcFill(Addr line, int way);
+    void llcEvict(Addr line, int way);
+    void llcDmaWriteLookup(Addr line, bool hit, int way);
+
     void preDumpStats() override;
 
   private:
@@ -81,7 +96,8 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
     void fenceWhileStopped() override;
     void endWhileStopped() override;
     void stage(unsigned source, DmaFirstTouchStage::Kind kind, Addr addr,
-               unsigned size, bool store, int port);
+               unsigned size, bool store, int port,
+               std::vector<DmaLlcWrite> outcomes = {});
     void applyStaged(Tick before);
     void started(uint64_t lines);
     void record(const DmaFirstTouch::Event &event);
@@ -93,6 +109,10 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
     std::mutex recordLock;
     OutputStream *out = nullptr;
     std::vector<uint64_t> buffer;
+    OutputStream *llcOut = nullptr;
+    std::vector<uint64_t> llcBuffer;
+    std::mutex llcLock;
+    DmaLlcHistory llc;
 
     struct ProbeStats : public statistics::Group
     {

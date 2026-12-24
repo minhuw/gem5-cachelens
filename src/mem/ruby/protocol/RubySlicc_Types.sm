@@ -231,6 +231,8 @@ structure (CacheMemory, external = "yes") {
   void profileDmaLookup(bool, bool, int, bool, bool, RequestPtr, Addr, bool);
   void profileDdioWayAccess(int);
   void profileDdioWayFill(int);
+  // Observation only (RubyDmaProbe llc_file): requester of the next event.
+  void noteLlcRequester(Addr, int, NodeID);
   AbstractCacheEntry getNullEntry();
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry);
   AbstractCacheEntry allocate(Addr, AbstractCacheEntry, bool);
