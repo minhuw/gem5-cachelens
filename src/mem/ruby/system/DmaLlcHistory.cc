@@ -96,6 +96,7 @@ DmaLlcHistory::dmaWriteLookup(Addr line, bool hit, int way, Tick now)
 {
     DmaLlcWrite w;
     w.lookup = now;
+    markDma(line);
     auto it = history.find(line);
     const bool known = it != history.end();
     panic_if(hit != (known && it->second.resident),
@@ -123,6 +124,38 @@ DmaLlcHistory::dmaWriteLookup(Addr line, bool hit, int way, Tick now)
         }
     }
     pending[line] = w;
+}
+
+void
+DmaLlcHistory::access(Addr line, int kind, int version, Tick now)
+{
+    Line &l = history[line];
+    l.lastRequest = now;
+    l.lastRequestClass = requesterClass(kind, version);
+}
+
+void
+DmaLlcHistory::markDma(Addr line)
+{
+    history[line].dmaEver = true;
+}
+
+DmaLlcHistory::Summary
+DmaLlcHistory::summary(Addr line) const
+{
+    Summary s;
+    auto it = history.find(line);
+    if (it == history.end())
+        return s;
+    const Line &l = it->second;
+    if (l.resident) {
+        s.fill = l.fill;
+        s.fillClass = l.fillClass;
+    }
+    s.lastRequest = l.lastRequest;
+    s.lastRequestClass = l.lastRequestClass;
+    s.dmaEver = l.dmaEver;
+    return s;
 }
 
 DmaLlcWrite

@@ -28,6 +28,7 @@
 
 #include "mem/ruby/system/RubyDmaProbe.hh"
 
+#include "base/cprintf.hh"
 #include "base/logging.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
@@ -46,6 +47,18 @@ RubyDmaProbe::RubyDmaProbe(const Params &p)
 {
     fatal_if(!p.llc_file.empty() && p.sample_file.empty(),
              "%s: llc_file needs sample_file", name());
+    if (!p.victim_file.empty()) {
+        victimOut = simout.create(p.victim_file, true, true);
+        fatal_if(!victimOut, "%s: cannot create %s", name(), p.victim_file);
+        victimBuffer.reserve(1 << 18);
+    }
+    l2Prefix = p.l2_request_file;
+    if (victimOut || !l2Prefix.empty()) {
+        registerExitCallback([this]() {
+            std::lock_guard<std::mutex> guard(llcLock);
+            flushV2();
+        });
+    }
     if (!p.sample_file.empty()) {
         out = simout.create(p.sample_file, true, true);
         fatal_if(!out, "%s: cannot create %s", name(), p.sample_file);
@@ -119,7 +132,111 @@ void
 RubyDmaProbe::llcDmaWriteLookup(Addr line, bool hit, int way)
 {
     std::lock_guard<std::mutex> guard(llcLock);
-    llc.dmaWriteLookup(line, hit, way, curTick());
+    // Without llc_file nothing takes the lookup: keep only dmaEver.
+    if (llcOut)
+        llc.dmaWriteLookup(line, hit, way, curTick());
+    else
+        llc.markDma(line);
+}
+
+void
+RubyDmaProbe::llcAccess(Addr line, int kind, int version)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    llc.access(line, kind, version, curTick());
+}
+
+void
+RubyDmaProbe::llcVictimNote(Addr victim, const VictimNote &note)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    // A note whose trigger stalled is overwritten by the retry; drop the
+    // stale rest now and then.
+    if (victimNotes.size() > 4096) {
+        for (auto it = victimNotes.begin(); it != victimNotes.end();) {
+            if (it->second.tick < note.tick)
+                it = victimNotes.erase(it);
+            else
+                ++it;
+        }
+    }
+    victimNotes[victim] = note;
+}
+
+void
+RubyDmaProbe::llcVictim(Addr victim, int way, int64_t set, Tick victim_touch,
+                        bool touch_known, std::vector<VictimWay> &ways,
+                        unsigned assoc, int io_ways)
+{
+    std::lock_guard<std::mutex> guard(llcLock);
+    const Tick now = curTick();
+    if (!victimHeader) {
+        victimBuffer.insert(victimBuffer.end(),
+                            {VictimMagic, VictimHeaderWords + assoc, assoc,
+                             uint64_t(int64_t(io_ways))});
+        victimHeader = true;
+    }
+    fatal_if(ways.size() != assoc, "%s: %d ways reported for a %d-way set",
+             name(), ways.size(), assoc);
+    for (VictimWay &v : ways)
+        if (v.valid)
+            v.dmaEver = llc.summary(v.line).dmaEver;
+    const VictimNote *note = nullptr;
+    auto it = victimNotes.find(victim);
+    if (it != victimNotes.end()) {
+        if (it->second.tick == now)
+            note = &it->second;
+    }
+    encodeVictim(victimBuffer, now, victim, way, set, note,
+                 llc.summary(victim), victim_touch, touch_known, ways);
+    if (it != victimNotes.end())
+        victimNotes.erase(it);
+    if (victimBuffer.size() >= (1 << 18))
+        writeWords(victimOut, victimBuffer);
+}
+
+void
+RubyDmaProbe::l2Request(int version, Addr line, int type)
+{
+    fatal_if(version < 0 || version >= int(L2Slots),
+             "%s: private L2 version %d", name(), version);
+    L2Slot &slot = l2Slots[version];
+    if (!slot.out) {
+        std::lock_guard<std::mutex> guard(l2CreateLock);
+        const std::string path = csprintf("%s-c%d.bin", l2Prefix, version);
+        slot.out = simout.create(path, true, true);
+        fatal_if(!slot.out, "%s: cannot create %s", name(), path);
+        slot.stream.buffer.reserve(1 << 14);
+    }
+    slot.stream.add(curTick(), line, type);
+    if (slot.stream.buffer.size() >= (1 << 14))
+        writeWords(slot.out, slot.stream.buffer);
+}
+
+void
+RubyDmaProbe::writeWords(OutputStream *os, std::vector<uint64_t> &words)
+{
+    if (words.empty())
+        return;
+    os->stream()->write(reinterpret_cast<const char *>(words.data()),
+                        words.size() * sizeof(uint64_t));
+    fatal_if(!*os->stream(), "%s: probe v2 write failed", name());
+    words.clear();
+}
+
+void
+RubyDmaProbe::flushV2()
+{
+    if (victimOut) {
+        writeWords(victimOut, victimBuffer);
+        victimOut->stream()->flush();
+    }
+    for (L2Slot &slot : l2Slots) {
+        if (slot.out) {
+            writeWords(slot.out, slot.stream.buffer);
+            slot.out->stream()->flush();
+        }
+    }
 }
 
 void
@@ -195,6 +312,11 @@ void
 RubyDmaProbe::preDumpStats()
 {
     SimObject::preDumpStats();
+    // Every queue is stopped: the v2 buffers can be written out.
+    if (victimOut || !l2Prefix.empty()) {
+        std::lock_guard<std::mutex> guard(llcLock);
+        flushV2();
+    }
     // Dumps run with every queue stopped at curTick.
     if (staged.staging())
         applyStaged(curTick());

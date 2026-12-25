@@ -51,6 +51,7 @@
 #include "mem/cache/replacement_policies/base.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/ruby/common/DataBlock.hh"
+#include "mem/ruby/common/NetDest.hh"
 #include "mem/ruby/protocol/CacheRequestType.hh"
 #include "mem/ruby/protocol/CacheResourceType.hh"
 #include "mem/ruby/protocol/RubyRequest.hh"
@@ -115,6 +116,18 @@ class CacheMemory : public SimObject
     // trigger on line. Recorded only when this is a DDIO LLC and the
     // Ruby system's DMA probe tracks the LLC.
     void noteLlcRequester(Addr line, int kind, int version);
+    // Probe v2 (victim_file), observation only: the requester of every
+    // request at this DDIO LLC bank, and the victim of a replacement the
+    // controller is about to trigger: the request it makes room for, the
+    // victim's coherence state (1 SS, 2 M, 3 MT, 4 transient), its L1
+    // sharers and owner (machines of l1's type).
+    void noteLlcAccess(Addr line, int kind, int version);
+    void noteLlcVictim(Addr victim, Addr requested, int kind, int version,
+                       int state, bool dirty, const NetDest &sharers,
+                       MachineID owner, MachineID l1);
+    // Probe v2 (l2_request_file): a private L2's request to the LLC or
+    // an INV it received (LlcStreams.hh L2Request), version its own.
+    void noteL2Request(Addr line, int type, int version);
 
     // Returns a NULL entry that acts as a placeholder for invalid lines
     AbstractCacheEntry*
@@ -248,6 +261,8 @@ class CacheMemory : public SimObject
     RubySystem *m_ruby_system = nullptr;
     /** The DMA probe, when it tracks this (DDIO LLC) cache. */
     RubyDmaProbe *m_llc_probe = nullptr;
+    /** The DMA probe, when it records private L2 requests. */
+    RubyDmaProbe *m_l2_probe = nullptr;
 
     Addr
     makeLineAddress(Addr addr) const

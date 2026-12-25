@@ -336,6 +336,12 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
         TBE tbe := TBEs[in_msg.addr];
 
         if (in_msg.Type == CoherenceRequestType:INV) {
+            // Probe v2 (observation only): 7 present, 8 absent.
+            if (is_valid(cache_entry) && cache_entry.CacheState != State:I) {
+              cache.noteL2Request(in_msg.addr, 7, version);
+            } else {
+              cache.noteL2Request(in_msg.addr, 8, version);
+            }
             if (is_valid(cache_entry) && inL0Cache(cache_entry.CacheState)) {
                 trigger(Event:L0_Invalidate_Else, in_msg.addr,
                         cache_entry, tbe);
@@ -415,6 +421,11 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETS;
+        if (in_msg.Class == CoherenceClass:GET_INSTR) {
+          cache.noteL2Request(address, 2, version);
+        } else {
+          cache.noteL2Request(address, 1, version);
+        }
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
                           l2_select_low_bit, l2_select_num_bits, clusterID));
@@ -432,6 +443,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETX;
+        cache.noteL2Request(address, 3, version);
         out_msg.Requestor := machineID;
         DPRINTF(RubySlicc, "%s\n", machineID);
         out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
@@ -450,6 +462,7 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:UPGRADE;
+        cache.noteL2Request(address, 4, version);
         out_msg.Requestor := machineID;
         out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
                           l2_select_low_bit, l2_select_num_bits, clusterID));
@@ -598,6 +611,11 @@ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
       assert(is_valid(cache_entry));
       out_msg.addr := address;
       out_msg.Type := CoherenceRequestType:PUTX;
+      if (cache_entry.Dirty) {
+        cache.noteL2Request(address, 6, version);
+      } else {
+        cache.noteL2Request(address, 5, version);
+      }
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Requestor:= machineID;
       out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,

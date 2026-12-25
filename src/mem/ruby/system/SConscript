@@ -59,9 +59,10 @@ Source('DMASequencer.cc')
 GTest('dma_sequencer.test', 'dma_sequencer.test.cc')
 Source('DmaFirstTouch.cc')
 Source('DmaLlcHistory.cc')
+Source('LlcStreams.cc')
 Source('RubyDmaProbe.cc')
 GTest('dma_first_touch.test', 'dma_first_touch.test.cc', 'DmaFirstTouch.cc',
-    'DmaLlcHistory.cc')
+    'DmaLlcHistory.cc', 'LlcStreams.cc')
 if env['CONF']['BUILD_GPU']:
     Source('GPUCoalescer.cc')
 Source('HTMSequencer.cc')

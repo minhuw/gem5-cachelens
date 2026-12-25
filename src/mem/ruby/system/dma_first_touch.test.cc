@@ -36,6 +36,7 @@
 
 #include "base/gtest/logging.hh"
 #include "mem/ruby/system/DmaFirstTouch.hh"
+#include "mem/ruby/system/LlcStreams.hh"
 
 using namespace gem5;
 using namespace gem5::ruby;
@@ -215,6 +216,110 @@ TEST(DmaLlcHistory, BrokenResidencyFailsLoudly)
     EXPECT_THROW(h.dmaWriteLookup(0x80, false, -1, 4), GTestException);
     EXPECT_THROW(h.dmaWriteLookup(0x80, true, 2, 4), GTestException);
     EXPECT_THROW(h.dmaWriteLookup(0xc0, true, 2, 4), GTestException);
+}
+
+TEST(DmaLlcHistory, VictimSummary)
+{
+    using H = DmaLlcHistory;
+    H h;
+    EXPECT_FALSE(h.summary(0x40).dmaEver);
+    h.access(0x40, H::CoreRead, 6, 10);
+    h.note(0x40, H::CoreRead, 6, 10);
+    h.fill(0x40, 9, 10);
+    h.access(0x40, H::Dma, 1, 20);
+    h.markDma(0x40);
+    H::Summary s = h.summary(0x40);
+    EXPECT_EQ(s.fill, 10);
+    EXPECT_EQ(s.fillClass, H::requesterClass(H::CoreRead, 6));
+    EXPECT_EQ(s.lastRequest, 20);
+    EXPECT_EQ(s.lastRequestClass, H::requesterClass(H::Dma, 1));
+    EXPECT_TRUE(s.dmaEver);
+    // Evicted: no fill of a current residency; the last request stays.
+    h.evict(0x40, 9, 30);
+    s = h.summary(0x40);
+    EXPECT_EQ(s.fill, 0);
+    EXPECT_EQ(s.lastRequest, 20);
+    // A v1 miss of a line only ever requested reads as never in the LLC.
+    h.access(0x80, H::CoreStore, 2, 40);
+    h.dmaWriteLookup(0x80, false, -1, 41);
+    DmaLlcWrite w = h.take(0x80);
+    EXPECT_EQ(w.outcome, DmaLlcWrite::Miss);
+    EXPECT_EQ(w.a, 0);
+    EXPECT_EQ(w.clsA, H::Never);
+    EXPECT_EQ(w.way, -1);
+}
+
+TEST(LlcStreams, VictimRecord)
+{
+    using H = DmaLlcHistory;
+    H::Summary h;
+    h.fill = 100;
+    h.fillClass = H::requesterClass(H::Dma, 1);
+    h.lastRequest = 900;
+    h.lastRequestClass = H::requesterClass(H::CoreRead, 3);
+    h.dmaEver = true;
+    VictimNote n;
+    n.tick = 5000;
+    n.requested = 0x9000;
+    n.kind = H::CoreStore;
+    n.version = 7;
+    n.state = 3;
+    n.dirty = true;
+    n.sharers = 0x9;
+    n.ownerValid = true;
+    n.owner = 3;
+    std::vector<VictimWay> ways(3);
+    ways[0] = {0x4000, true, true, 1000, true};
+    ways[1] = {0, false, false, 0, true};
+    ways[2] = {0x8040, true, false, 4000, true};
+    std::vector<uint64_t> r;
+    encodeVictim(r, 5000, 0x4000, 0, 77, &n, h, 1000, true, ways);
+    ASSERT_EQ(r.size(), VictimHeaderWords + 3);
+    EXPECT_EQ(r[0], 5000);
+    EXPECT_EQ(r[1], 0x4000 | 1 | 2 | (3 << 2) | 32);
+    EXPECT_EQ(r[2], 0x9000 | H::CoreStore);
+    EXPECT_EQ(r[3], 7 | (uint64_t(h.lastRequestClass) << 16) |
+                    (uint64_t(h.fillClass) << 32));
+    EXPECT_EQ(r[4], 1000);
+    EXPECT_EQ(r[5], 900);
+    EXPECT_EQ(r[6], 100);
+    EXPECT_EQ(r[7], 0x9 | (1 << 16) | (3 << 17) | (uint64_t(77) << 32));
+    EXPECT_EQ(r[8], (0x4000 >> 6) | (1ULL << 30) | (1ULL << 31) |
+                    (uint64_t(4) << 32));
+    EXPECT_EQ(r[9], uint64_t(5) << 32);  // invalid way, its data touched at 0
+    EXPECT_EQ(r[10] >> 32, 1);
+    EXPECT_EQ(r[10] & ((1ULL << 30) - 1), 0x8040 >> 6);
+    // Unnoted (e.g. a directory invalidation): no evictor, no sharers.
+    r.clear();
+    ways[0].touchKnown = false;
+    encodeVictim(r, 6000, 0x4000, 0, 77, nullptr, h, 0, false, ways);
+    EXPECT_EQ(r[1] & 31, 0);
+    EXPECT_EQ(r[2], 0);
+    EXPECT_EQ(r[4], 0);
+    EXPECT_EQ(r[8] >> 32, 0xffffffffULL);
+    // Not a line address: loud.
+    EXPECT_THROW(encodeVictim(r, 1, 0x4004, 0, 0, nullptr, h, 0, false,
+                              ways), GTestException);
+}
+
+TEST(LlcStreams, L2RequestsRecordStalledInvOnce)
+{
+    L2RequestStream s;
+    EXPECT_TRUE(s.add(10, 0x1000, GetS));
+    EXPECT_TRUE(s.add(20, 0x1000, InvPresent));
+    EXPECT_FALSE(s.add(25, 0x1000, InvPresent));  // the stalled re-peek
+    EXPECT_TRUE(s.add(26, 0x2000, InvAbsent));
+    EXPECT_TRUE(s.add(30, 0x1000, GetX));
+    EXPECT_TRUE(s.add(40, 0x1000, InvPresent));   // a new INV after a request
+    EXPECT_TRUE(s.add(50, 0x1000, PutXDirty));
+    ASSERT_EQ(s.buffer.size(), 12);
+    EXPECT_EQ(s.buffer[0], 10);
+    EXPECT_EQ(s.buffer[1], 0x1000 | GetS);
+    EXPECT_EQ(s.buffer[3], 0x1000 | InvPresent);
+    EXPECT_EQ(s.buffer[5], 0x2000 | InvAbsent);
+    EXPECT_EQ(s.buffer[11], 0x1000 | PutXDirty);
+    EXPECT_THROW(s.add(60, 0x1001, GetS), GTestException);
+    EXPECT_THROW(s.add(60, 0x1000, 9), GTestException);
 }
 
 namespace

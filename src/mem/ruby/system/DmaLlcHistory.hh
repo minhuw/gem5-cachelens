@@ -95,6 +95,20 @@ class DmaLlcHistory
     void fill(Addr line, int way, Tick now);
     void evict(Addr line, int way, Tick now);
     void dmaWriteLookup(Addr line, bool hit, int way, Tick now);
+    /** Victim tracking: the requester of a request for line at the LLC
+     * (its last request); a device DMA write of line (dmaEver). */
+    void access(Addr line, int kind, int version, Tick now);
+    void markDma(Addr line);
+    /** A line's victim-relevant history (zeros if unknown). */
+    struct Summary
+    {
+        Tick fill = 0;
+        Tick lastRequest = 0;
+        uint16_t fillClass = Never;
+        uint16_t lastRequestClass = Never;
+        bool dmaEver = false;
+    };
+    Summary summary(Addr line) const;
     /** The pending lookup of line (outcome None if there is none). */
     DmaLlcWrite take(Addr line);
 
@@ -113,6 +127,9 @@ class DmaLlcHistory
         int8_t fillWay = -1;
         int8_t evictWay = -1;
         bool resident = false;
+        bool dmaEver = false;
+        Tick lastRequest = 0;
+        uint16_t lastRequestClass = Never;
     };
     struct Note
     {

@@ -244,6 +244,15 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
     return 5;
   }
 
+  // Probe v2 victim state: 1 SS, 2 M, 3 MT, 4 transient (observation only).
+  int llcVictimState(Entry cache_entry, Addr addr) {
+    State state := getState(TBEs[addr], cache_entry, addr);
+    if (state == State:SS) { return 1; }
+    if (state == State:M) { return 2; }
+    if (state == State:MT) { return 3; }
+    return 4;
+  }
+
   // dma-llc-state-v1 fixed indices: only accepted stable states are legal.
   int dmaProfileState(State state) {
     if (state == State:NP) { return 0; }
@@ -435,6 +444,8 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
                 in_msg.Requestor, in_msg.Type, in_msg.Destination);
 
         assert(in_msg.Destination.isElement(machineID));
+        L2cache.noteLlcAccess(line_addr, llcRequestKind(in_msg.Type),
+                              machineIDToNodeID(in_msg.Requestor));
 
         if (in_msg.Type == CoherenceRequestType:DMA_READ) {
           assert(machineIDToMachineType(in_msg.Requestor) == MachineType:DMA);
@@ -474,6 +485,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
               L2cache.noteLlcRequester(victim, 1,
                                        machineIDToNodeID(in_msg.Requestor));
               Entry victim_entry := getCacheEntry(victim);
+              L2cache.noteLlcVictim(victim, line_addr, 1,
+                                    machineIDToNodeID(in_msg.Requestor),
+                                    llcVictimState(victim_entry, victim),
+                                    isDirty(victim_entry), victim_entry.Sharers,
+                                    victim_entry.Exclusive,
+                                    createMachineID(MachineType:L1Cache,
+                                                    intToID(0)));
               if (isDirty(victim_entry)) {
                 trigger(Event:DDIO_Replacement, victim, victim_entry,
                         TBEs[victim]);
@@ -510,6 +528,13 @@ machine(MachineType:L2Cache, "MESI Directory L2 Cache CMP")
               L2cache.noteLlcRequester(victim, llcRequestKind(in_msg.Type),
                                        machineIDToNodeID(in_msg.Requestor));
               Entry L2cache_entry := getCacheEntry(victim);
+              L2cache.noteLlcVictim(victim, line_addr, llcRequestKind(in_msg.Type),
+                                    machineIDToNodeID(in_msg.Requestor),
+                                    llcVictimState(L2cache_entry, victim),
+                                    isDirty(L2cache_entry), L2cache_entry.Sharers,
+                                    L2cache_entry.Exclusive,
+                                    createMachineID(MachineType:L1Cache,
+                                                    intToID(0)));
               if (isDirty(L2cache_entry)) {
                 trigger(Event:L2_Replacement, victim, L2cache_entry,
                         TBEs[victim]);

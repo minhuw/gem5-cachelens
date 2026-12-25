@@ -20,3 +20,12 @@ class RubyDmaProbe(SimObject):
         "binary LLC outcome file of the W samples, one record per "
         "sample_file record ('' = none; needs sample_file)",
     )
+    victim_file = Param.String(
+        "",
+        "binary record of every LLC deallocation (LlcStreams.hh; '' = none)",
+    )
+    l2_request_file = Param.String(
+        "",
+        "prefix of the per private L2 request files <prefix>-c<version>.bin "
+        "(LlcStreams.hh; '' = none)",
+    )

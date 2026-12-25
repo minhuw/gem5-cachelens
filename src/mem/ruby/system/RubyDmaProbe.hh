@@ -29,7 +29,9 @@
 #ifndef __MEM_RUBY_SYSTEM_RUBYDMAPROBE_HH__
 #define __MEM_RUBY_SYSTEM_RUBYDMAPROBE_HH__
 
+#include <array>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,7 @@
 #include "base/types.hh"
 #include "mem/ruby/system/DmaFirstTouch.hh"
 #include "mem/ruby/system/DmaLlcHistory.hh"
+#include "mem/ruby/system/LlcStreams.hh"
 #include "params/RubyDmaProbe.hh"
 #include "sim/partition_participant.hh"
 #include "sim/sim_object.hh"
@@ -64,6 +67,13 @@ namespace ruby
  * 2 hit), clsA | clsB << 16 | uint8(way) << 32 (DmaLlcWrite). Off, the
  * banks report nothing and nothing else changes.
  *
+ * Probe v2 (LlcStreams.hh): with victim_file, every LLC deallocation of a
+ * DDIO LLC bank gets a record of the victim, its evictor and its set;
+ * with l2_request_file, every private L2 (MESI_Three_Level L1Cache) writes
+ * its requests to the LLC and the INVs it receives to its own file.
+ * Records are flushed when a buffer fills, before each stats dump and at
+ * the exit.
+ *
  * While the run is partitioned (fenced or thread), every port's calls are
  * staged (DmaFirstTouchStage) and applied in (tick, port, sequence) order
  * at each fence, before each stats dump and at the end, so both modes
@@ -82,8 +92,19 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
                    int port);
     void dmaRead(unsigned source, Addr addr, unsigned size);
 
-    /** Whether the LLC is tracked (llc_file set). */
-    bool llcTracking() const { return llcOut != nullptr; }
+    /** Whether the LLC banks report to the probe (llc_file or
+     * victim_file set). */
+    bool llcTracking() const { return llcOut || victimOut; }
+    bool victimTracking() const { return victimOut != nullptr; }
+    bool l2RequestTracking() const { return !l2Prefix.empty(); }
+    void llcAccess(Addr line, int kind, int version);
+    void llcVictimNote(Addr victim, const VictimNote &note);
+    /** At a deallocation, before the victim's replacement data is reset. */
+    void llcVictim(Addr victim, int way, int64_t set, Tick victim_touch,
+                   bool touch_known, std::vector<VictimWay> &ways,
+                   unsigned assoc, int io_ways);
+    /** From the private L2 of version; one host thread per version. */
+    void l2Request(int version, Addr line, int type);
     void llcNote(Addr line, int kind, int version);
     void llcFill(Addr line, int way);
     void llcEvict(Addr line, int way);
@@ -102,6 +123,8 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
     void started(uint64_t lines);
     void record(const DmaFirstTouch::Event &event);
     void flush();
+    void flushV2();
+    void writeWords(OutputStream *os, std::vector<uint64_t> &words);
 
     DmaFirstTouch table;
     DmaFirstTouchStage staged;
@@ -113,6 +136,19 @@ class RubyDmaProbe : public SimObject, private PartitionParticipant
     std::vector<uint64_t> llcBuffer;
     std::mutex llcLock;
     DmaLlcHistory llc;
+    OutputStream *victimOut = nullptr;
+    std::vector<uint64_t> victimBuffer;
+    bool victimHeader = false;
+    std::unordered_map<Addr, VictimNote> victimNotes;
+    std::string l2Prefix;
+    static constexpr unsigned L2Slots = 64;
+    struct L2Slot
+    {
+        OutputStream *out = nullptr;
+        L2RequestStream stream;
+    };
+    std::array<L2Slot, L2Slots> l2Slots;
+    std::mutex l2CreateLock;
 
     struct ProbeStats : public statistics::Group
     {

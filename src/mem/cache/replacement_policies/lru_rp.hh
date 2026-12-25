@@ -65,6 +65,13 @@ class LRU : public Base
     LRU(const Params &p);
     ~LRU() = default;
 
+    /** Observation only: the tick data was last touched (or reset). */
+    static Tick
+    lastTouch(const ReplacementData *data)
+    {
+        return static_cast<const LRUReplData *>(data)->lastTouchTick;
+    }
+
     /**
      * Invalidate replacement data to set it as the next probable victim.
      * Sets its last touch tick as the starting tick.

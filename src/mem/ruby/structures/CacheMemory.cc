@@ -131,6 +131,50 @@ CacheMemory::setRubySystem(RubySystem* rs)
     RubyDmaProbe *probe = rs->getDmaProbe();
     m_llc_probe = m_ddio_way_part >= 0 && probe && probe->llcTracking() ?
         probe : nullptr;
+    m_l2_probe = probe && probe->l2RequestTracking() ? probe : nullptr;
+}
+
+void
+CacheMemory::noteLlcAccess(Addr line, int kind, int version)
+{
+    if (m_llc_probe && m_llc_probe->victimTracking())
+        m_llc_probe->llcAccess(line, kind, version);
+}
+
+void
+CacheMemory::noteLlcVictim(Addr victim, Addr requested, int kind,
+                           int version, int state, bool dirty,
+                           const NetDest &sharers, MachineID owner,
+                           MachineID l1)
+{
+    if (!m_llc_probe || !m_llc_probe->victimTracking())
+        return;
+    VictimNote n;
+    n.tick = curTick();
+    n.requested = requested;
+    n.kind = kind;
+    n.version = version;
+    n.state = state;
+    n.dirty = dirty;
+    NetDest rest = sharers;
+    while (!rest.isEmpty()) {
+        const MachineID m = rest.smallestElement();
+        if (m.type == l1.type && m.num < 16)
+            n.sharers |= 1 << m.num;
+        rest.remove(m);
+    }
+    if (state == 3 && owner.type == l1.type) {
+        n.ownerValid = true;
+        n.owner = uint8_t(owner.num);
+    }
+    m_llc_probe->llcVictimNote(victim, n);
+}
+
+void
+CacheMemory::noteL2Request(Addr line, int type, int version)
+{
+    if (m_l2_probe)
+        m_l2_probe->l2Request(version, makeLineAddress(line), type);
 }
 
 void
@@ -627,6 +671,29 @@ CacheMemory::deallocate(Addr address)
     DPRINTF(RubyCache, "deallocating address: %#x\n", address);
     AbstractCacheEntry* entry = lookup(address);
     assert(entry != nullptr);
+    if (m_llc_probe && m_llc_probe->victimTracking()) {
+        // Before the victim's replacement data is reset.
+        auto *lru = dynamic_cast<replacement_policy::LRU *>(
+            m_replacementPolicy_ptr);
+        const int64_t set = entry->getSet();
+        std::vector<VictimWay> ways(m_cache_assoc);
+        for (int w = 0; w < m_cache_assoc; ++w) {
+            const AbstractCacheEntry *e = m_cache[set][w];
+            VictimWay &v = ways[w];
+            v.valid = e && e->m_Permission != AccessPermission_NotPresent;
+            if (v.valid)
+                v.line = e->m_Address;
+            if (lru && replacement_data[set][w]) {
+                v.touchKnown = true;
+                v.lastTouch = replacement_policy::LRU::lastTouch(
+                    replacement_data[set][w].get());
+            }
+        }
+        const VictimWay &own = ways[entry->getWay()];
+        m_llc_probe->llcVictim(address, entry->getWay(), set, own.lastTouch,
+                               own.touchKnown, ways, m_cache_assoc,
+                               m_ddio_way_part);
+    }
     m_replacementPolicy_ptr->invalidate(entry->replacementData);
     uint32_t cache_set = entry->getSet();
     uint32_t way = entry->getWay();
